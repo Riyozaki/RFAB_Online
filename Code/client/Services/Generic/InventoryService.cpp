@@ -365,6 +365,13 @@ void InventoryService::OnNotifyEquipmentChanges(const NotifyEquipmentChanges& ac
         }
     }
 
+    if (pActor->formID != 0x14 && pItem->formType == FormType::Armor)
+        spdlog::info("[RFAB EquipSync] applying peer {} of armour {:X} on actor {:X} (server id {:X}, count {})",
+                     acMessage.Unequip ? "unequip" : "equip",
+                     pItem->formID,
+                     pActor->formID,
+                     acMessage.ServerId,
+                     acMessage.Count);
     if (acMessage.Unequip)
     {
         pEquipManager->UnEquip(pActor, pItem, nullptr, acMessage.Count, pEquipSlot, false, true, false, false, nullptr);
