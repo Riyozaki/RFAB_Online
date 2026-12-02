@@ -34,6 +34,18 @@ namespace
             std::chrono::steady_clock::now().time_since_epoch())
             .count());
 }
+// At most one unmapped-form error line per second. The per-frame discovery loop used to log thousands of
+// identical errors per second (30 MB of client logs per minute, synchronous console + file sinks on the game
+// thread) whenever a cell or worldspace could not be translated, e.g. before the server mod list arrived.
+void ReportUnmappedFormOncePerSecond(const char* acWhat, uint32_t aFormId) noexcept
+{
+    static uint64_t s_lastReportMs = 0;
+    const uint64_t now = NowDiscoverySteadyMs();
+    if (now - s_lastReportMs < 1000ULL)
+        return;
+    s_lastReportMs = now;
+    spdlog::error("Failed to find {} for form id {:X} (further occurrences suppressed for 1s)", acWhat, aFormId);
+}
 } // namespace
 
 DiscoveryService::DiscoveryService(World& aWorld, entt::dispatcher& aDispatcher) noexcept
@@ -50,6 +62,14 @@ void DiscoveryService::VisitCell(bool aForceTrigger) noexcept
 {
     const PlayerCharacter* pPlayer = PlayerCharacter::Get();
     if (!pPlayer)
+        return;
+    // No runtime form id can be translated into a server id until the server mod list has been applied (offline,
+    // or during the connect handshake). Visiting cells anyway failed for every cell and logged an error PER FRAME
+    // (~5,000/s, 30 MB of logs per minute, main-thread stalls from the synchronous console/file sinks) - this was
+    // the 'console full of errors' seen on every launch. All CellChange/GridCellChange/LocationChange consumers
+    // are network sends or remote-entity upkeep, so simply wait: the first visit after the handshake runs with
+    // empty caches (m_worldSpaceId == 0) and emits the full grid cell change exactly as a forced visit would.
+    if (!m_world.GetModSystem().IsModListSynced())
         return;
 
     if (pPlayer->GetWorldSpace())
@@ -94,7 +114,7 @@ void DiscoveryService::VisitExteriorCell(bool aForceTrigger) noexcept
 
         if (!m_world.GetModSystem().GetServerModId(pWorldSpace->formID, cellChangeEvent.WorldSpaceId))
         {
-            spdlog::error("Failed to find world space id for form id {:X}", pWorldSpace->formID);
+            ReportUnmappedFormOncePerSecond("world space id", pWorldSpace->formID);
             return;
         }
 
@@ -104,7 +124,7 @@ void DiscoveryService::VisitExteriorCell(bool aForceTrigger) noexcept
 
         if (!pCell || !m_world.GetModSystem().GetServerModId(pCell->formID, cellChangeEvent.CellId))
         {
-            spdlog::error("Failed to find cell id for form id {:X}", pCell ? pCell->formID : 0u);
+            ReportUnmappedFormOncePerSecond("cell id", pCell ? pCell->formID : 0u);
             return;
         }
 
@@ -127,7 +147,7 @@ void DiscoveryService::VisitInteriorCell(bool aForceTrigger) noexcept
 
         if (!m_world.GetModSystem().GetServerModId(cellId, cellChangeEvent.CellId))
         {
-            spdlog::error("Failed to find cell id {:X}", cellId);
+            ReportUnmappedFormOncePerSecond("cell id", cellId);
             return;
         }
 
@@ -169,7 +189,7 @@ void DiscoveryService::DetectGridCellChange(TESWorldSpace* aWorldSpace, bool aNe
             GameId cellId{};
             if (!m_world.GetModSystem().GetServerModId(pCell->formID, cellId))
             {
-                spdlog::error("Failed to find cell id for form id {:X}", pCell->formID);
+                ReportUnmappedFormOncePerSecond("cell id", pCell->formID);
                 continue;
             }
 
@@ -183,7 +203,7 @@ void DiscoveryService::DetectGridCellChange(TESWorldSpace* aWorldSpace, bool aNe
 
     if (!pCell || !m_world.GetModSystem().GetServerModId(pCell->formID, changeEvent.PlayerCell))
     {
-        spdlog::error("Failed to find cell id for form id {:X}", pCell ? pCell->formID : 0u);
+        ReportUnmappedFormOncePerSecond("cell id", pCell ? pCell->formID : 0u);
         return;
     }
 

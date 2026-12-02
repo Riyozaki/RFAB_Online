@@ -57,6 +57,20 @@ TiltedOnlineApp::TiltedOnlineApp()
 {
     // Set console code page to UTF-8 so console known how to interpret string data
     SetConsoleOutputCP(CP_UTF8);
+    // The client is a console-subsystem process, so Windows creates the console automatically. Disable its
+    // QuickEdit (Mark/Select) mode: a single click in that console window freezes the output buffer and every
+    // synchronous spdlog write from the game thread then blocks forever -> Skyrim hangs 'until Enter is pressed
+    // in the console'. Modifying the console mode is harmless when no console is attached.
+    if (HANDLE hConsoleInput = GetStdHandle(STD_INPUT_HANDLE); hConsoleInput != nullptr && hConsoleInput != INVALID_HANDLE_VALUE)
+    {
+        DWORD consoleMode = 0;
+        if (GetConsoleMode(hConsoleInput, &consoleMode))
+        {
+            consoleMode |= ENABLE_EXTENDED_FLAGS;
+            consoleMode &= ~static_cast<DWORD>(ENABLE_QUICK_EDIT_MODE);
+            SetConsoleMode(hConsoleInput, consoleMode);
+        }
+    }
 
     const wchar_t* pClientDir = GetTiltedClientDirW();
     auto logPath = (pClientDir && *pClientDir) ? (std::filesystem::path(pClientDir) / "logs") : (TiltedPhoques::GetPath() / "logs");

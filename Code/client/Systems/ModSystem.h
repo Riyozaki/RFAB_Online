@@ -1,6 +1,7 @@
 #pragma once
 
 #include <shared_mutex>
+#include <common/CoopPacketSafety.h>
 
 struct Mods;
 struct GameId;
@@ -19,6 +20,15 @@ struct ModSystem
     bool GetServerModId(uint32_t aGameId, GameId& aServerId) const noexcept;
     uint32_t GetGameId(uint32_t aServerId, uint32_t aFormId) const noexcept;
     uint32_t GetGameId(const GameId& acGameId) const noexcept;
+    /**
+     * @brief True once the server mod list has been applied (Skyrim.esm, load slot 0, is mapped). Until then no
+     *        runtime form id can be translated into a server id, so cell/worldspace discovery must not run.
+     */
+    [[nodiscard]] bool IsModListSynced() const noexcept
+    {
+        std::shared_lock<std::shared_mutex> lock(m_mutex);
+        return m_standardToServer[0] != CoopPacketSafety::kUnmappedServerModId;
+    }
 
 protected:
     void HandleMods(const Mods& acMods) noexcept;

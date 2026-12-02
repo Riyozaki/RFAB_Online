@@ -348,3 +348,46 @@ TEST_CASE("v3.1.7-arena co-op aggro: peer proximity and peer damage share the sm
         CHECK(combatH.find("void EngageCoopCombatTarget(Actor* apNpc, Actor* apTarget, entt::entity aNpcEntity, const char* apReason) const noexcept;") != std::string::npos);
     }
 }
+
+TEST_CASE("v3.1.7-arena client: no per-frame discovery error flood, QuickEdit-proof console, hang capture tool shipped", "[rfab][v317][stability]")
+{
+    const auto root = FindV311RepoRoot();
+    REQUIRE(!root.empty());
+    const std::string discCpp = LoadV311RepoFile(root, "Code/client/Services/Generic/DiscoveryService.cpp");
+    const std::string modSysH = LoadV311RepoFile(root, "Code/client/Systems/ModSystem.h");
+    const std::string appCpp = LoadV311RepoFile(root, "Code/client/TiltedOnlineApp.cpp");
+    SECTION("Cell discovery waits for the server mod list and reports unmapped forms at most once per second")
+    {
+        // Observed on every launch: ~5,000 'Failed to find cell id' errors per second from the game thread while
+        // offline / during the connect handshake (30 MB of client logs per minute, console + file sinks block).
+        CHECK(modSysH.find("bool IsModListSynced() const noexcept") != std::string::npos);
+        CHECK(discCpp.find("if (!m_world.GetModSystem().IsModListSynced())") != std::string::npos);
+        CHECK(discCpp.find("void ReportUnmappedFormOncePerSecond(const char* acWhat, uint32_t aFormId) noexcept") != std::string::npos);
+        // Exactly one raw spdlog::error left for unmapped forms: inside the rate limiter itself.
+        size_t rawErrors = 0;
+        for (size_t pos = 0; (pos = discCpp.find("spdlog::error(\"Failed to find", pos)) != std::string::npos; ++rawErrors)
+            pos += 10;
+        CHECK(rawErrors == 1);
+        CHECK(discCpp.find("ReportUnmappedFormOncePerSecond(\"cell id\", pCell ? pCell->formID : 0u);") != std::string::npos);
+        CHECK(discCpp.find("ReportUnmappedFormOncePerSecond(\"world space id\", pWorldSpace->formID);") != std::string::npos);
+    }
+    SECTION("Console QuickEdit (Mark/Select) mode is disabled: a click in the client console must not freeze the game thread")
+    {
+        CHECK(appCpp.find("consoleMode &= ~static_cast<DWORD>(ENABLE_QUICK_EDIT_MODE);") != std::string::npos);
+        CHECK(appCpp.find("SetConsoleMode(hConsoleInput, consoleMode);") != std::string::npos);
+    }
+    SECTION("Hang diagnostics tool is part of the installer, quick update and repo")
+    {
+        const std::string capturePs1 = LoadV311RepoFile(root, "Tools/rfab/Capture-RfabHang.ps1");
+        const std::string diagBat = LoadV311RepoFile(root, "DIAG_RFAB_HANG.bat");
+        CHECK(capturePs1.find("cdb.exe") != std::string::npos);
+        CHECK(capturePs1.find("~*kn") != std::string::npos);
+        CHECK(capturePs1.find(".detach") != std::string::npos);
+        CHECK(diagBat.find("Capture-RfabHang.ps1") != std::string::npos);
+        const std::string setupCpp = LoadV311RepoFile(root, "Tools/rfab/Setup-RfabOnline.ps1");
+        CHECK(setupCpp.find("Capture-RfabHang.ps1") != std::string::npos);
+        const std::string pkgCpp = LoadV311RepoFile(root, "Tools/rfab/Package-Release.ps1");
+        CHECK(pkgCpp.find("Capture-RfabHang.ps1") != std::string::npos);
+        CHECK(pkgCpp.find("DIAG_RFAB_HANG.bat") != std::string::npos);
+    }
+}
