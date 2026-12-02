@@ -1295,6 +1295,15 @@ $env:TILTED_ACCEPT_EULA = "true"
 } else {
     Write-Ok "Установлен клиентский пакет (для подключения к серверу хоста)."
 }
+# Log/report collector: lives next to START_RFAB_SERVER.bat so players can zip tp_client.log, server logs,
+# crash dumps and MO2 profile into Desktop\RFAB_Report_<stamp>.zip with one double-click (secrets hidden).
+$CollectorSrc = Join-Path $PSScriptRoot "Collect-RfabReport.ps1"
+if (Test-Path -LiteralPath $CollectorSrc) {
+    Copy-Item -LiteralPath $CollectorSrc -Destination (Join-Path $RfabDir "Collect-RfabReport.ps1") -Force
+    $CollectBat = "@echo off`r`nchcp 65001 >nul`r`ntitle RFAB Online - report collector`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0Collect-RfabReport.ps1`" %*`r`necho.`r`npause`r`n"
+    [System.IO.File]::WriteAllText((Join-Path $RfabDir "COLLECT_RFAB_REPORT.bat"), $CollectBat, [System.Text.Encoding]::ASCII)
+    Write-Ok "Сборщик отчёта о проблеме (логи -> zip на рабочем столе): $(Join-Path $RfabDir 'COLLECT_RFAB_REPORT.bat')"
+}
 
 Write-Host "`n==============================================================" -ForegroundColor Green
 Write-Host "  УСПЕШНО! Чистая установка RFAB Online завершена!            " -ForegroundColor Green
@@ -1310,5 +1319,7 @@ Write-Host "  3. В игре нажмите ПРАВЫЙ CTRL (или F2) -> П�
 Write-Host "     - Хост вводит:   127.0.0.1:10578" -ForegroundColor Cyan
 Write-Host "     - Друзья вводят: <IP хоста из окна сервера / Radmin VPN>:10578" -ForegroundColor Cyan
 Write-Host "     (В одну группу все игроки добавляются автоматически!)" -ForegroundColor Green
+Write-Host "  4. Проблемы, вылет, баги (враги / десинхрон / сейвы)? Закройте игру и запустите:" -ForegroundColor White
+Write-Host "     $RfabDir\COLLECT_RFAB_REPORT.bat  -> zip с логами появится на Рабочем столе" -ForegroundColor Yellow
 $global:LASTEXITCODE = 0
 exit 0

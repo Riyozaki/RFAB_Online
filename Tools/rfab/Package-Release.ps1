@@ -112,6 +112,10 @@ Copy-Item -LiteralPath (Join-Path $RepoRoot "INSTALL_RFAB_ONLINE.bat") `
           -Destination (Join-Path $StageRoot "INSTALL_RFAB_ONLINE.bat") -Force
 Copy-Item -LiteralPath (Join-Path $RepoRoot "PROCHTI_MENYA.txt") `
           -Destination (Join-Path $StageRoot "PROCHTI_MENYA.txt") -Force
+Copy-Item -LiteralPath (Join-Path $RepoRoot "Tools\rfab\Collect-RfabReport.ps1") `
+          -Destination (Join-Path $StageTools "Collect-RfabReport.ps1") -Force
+Copy-Item -LiteralPath (Join-Path $RepoRoot "COLLECT_RFAB_REPORT.bat") `
+          -Destination (Join-Path $StageRoot "COLLECT_RFAB_REPORT.bat") -Force
 
 Write-Host "==> [4/6] Running PE64 Transitive DLL Import Auto-Bundler & Integrity Gate..." -ForegroundColor Cyan
 $XmakePkgDir = Join-Path $env:LOCALAPPDATA ".xmake\packages"
@@ -202,6 +206,22 @@ if (-not (Test-Path -LiteralPath (Join-Path $MockRfab "RFAB_Online_Server\Skyrim
 if (-not (Test-Path -LiteralPath (Join-Path $MockRfab "START_RFAB_SERVER.bat"))) {
     throw "START_RFAB_SERVER.bat missing in <RfabDir>!"
 }
+# Report collector must be installed next to START_RFAB_SERVER.bat (<RfabDir>) and must work on the fresh mock install
+$CollectorInstalled = Join-Path $MockRfab "Collect-RfabReport.ps1"
+if (-not (Test-Path -LiteralPath $CollectorInstalled)) { throw "Collect-RfabReport.ps1 was not installed into <RfabDir>!" }
+if (-not (Test-Path -LiteralPath (Join-Path $MockRfab "COLLECT_RFAB_REPORT.bat"))) { throw "COLLECT_RFAB_REPORT.bat was not installed into <RfabDir>!" }
+$CollectOut = Join-Path $StageOuter "report_e2e_out"
+$ErrorActionPreference = "Continue"
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $CollectorInstalled -GameRoot $MockRfab -OutDir $CollectOut -NoUi
+$collectCode = $LASTEXITCODE
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $CollectorInstalled -SelfTest
+$collectSelfTestCode = $LASTEXITCODE
+$ErrorActionPreference = "Stop"
+if ($collectCode -ne 0) { throw "Collect-RfabReport.ps1 failed on the freshly installed mock RFAB ($collectCode)!" }
+if ($collectSelfTestCode -ne 0) { throw "Collect-RfabReport.ps1 -SelfTest failed under Windows PowerShell ($collectSelfTestCode)!" }
+$CollectedZip = Get-ChildItem -LiteralPath $CollectOut -Filter "RFAB_Report_*.zip" -File -ErrorAction SilentlyContinue | Select-Object -First 1
+if (-not $CollectedZip) { throw "Collect-RfabReport.ps1 reported success but wrote no RFAB_Report_*.zip!" }
+Write-Host "[RFAB_RESULT] report collector: installed into <RfabDir>, collected the mock install ($([math]::Round($CollectedZip.Length / 1KB)) KB zip)"
 $patchedEf = [System.IO.File]::ReadAllText((Join-Path $MockRfab "MO2\mods\EngineFixes\SKSE\Plugins\EngineFixes.toml"))
 if ($patchedEf -notmatch 'MemoryManager\s*=\s*false' -or $patchedEf -notmatch 'FormCaching\s*=\s*false' -or $patchedEf -notmatch 'TreeLODReferenceCaching\s*=\s*false' -or $patchedEf -notmatch 'SaveGameMaxSize\s*=\s*false' -or $patchedEf -match '(?m)^\s*S\s*=\s*a') {
     throw "EngineFixes.toml was not healed to MemoryManager/FormCaching/TreeLODReferenceCaching/SaveGameMaxSize = false (or retained invalid 'S = a'):`n$patchedEf"
@@ -233,6 +253,8 @@ foreach ($qf in @("SkyrimSE.exe", "SkyrimTogether.exe", "EarlyLoad.dll", "TPProc
     Copy-Item -LiteralPath (Join-Path $StageClient $qf) -Destination (Join-Path $QuickDir $qf) -Force
 }
 Copy-Item -LiteralPath (Join-Path $StageMo2 "SkyrimTogether.esp") -Destination (Join-Path $QuickDir "SkyrimTogether.esp") -Force
+Copy-Item -LiteralPath (Join-Path $StageTools "Collect-RfabReport.ps1") -Destination (Join-Path $QuickDir "Collect-RfabReport.ps1") -Force
+Copy-Item -LiteralPath (Join-Path $StageRoot "COLLECT_RFAB_REPORT.bat") -Destination (Join-Path $QuickDir "COLLECT_RFAB_REPORT.bat") -Force
 if (Test-Path -LiteralPath (Join-Path $StageMo2 "SkyrimTogetherQuestPatches.esp")) {
     Copy-Item -LiteralPath (Join-Path $StageMo2 "SkyrimTogetherQuestPatches.esp") -Destination (Join-Path $QuickDir "SkyrimTogetherQuestPatches.esp") -Force
 }
@@ -499,6 +521,12 @@ if (Test-Path -LiteralPath $StartBat) {
     Start-Process -FilePath "cmd.exe" -ArgumentList "/c `"$StartBat`"" -WorkingDirectory $GameRoot
     Write-Host "  [OK] Fresh RFAB Online Server started on port 10578!" -ForegroundColor Green
 }
+# Refresh the log/report collector in the game root (zip with client/server logs -> Desktop)
+foreach ($cf in @("Collect-RfabReport.ps1", "COLLECT_RFAB_REPORT.bat")) {
+    $cSrc = Join-Path $SrcDir $cf
+    if (Test-Path -LiteralPath $cSrc) { Copy-Item -LiteralPath $cSrc -Destination (Join-Path $GameRoot $cf) -Force }
+}
+Write-Host "  [OK] Report collector -> $GameRoot\COLLECT_RFAB_REPORT.bat" -ForegroundColor Green
 Write-Host "`nALL DONE! Launch 'RFAB Online - Play' in Mod Organizer 2 and press Right Ctrl / F2 -> 127.0.0.1" -ForegroundColor Cyan
 '@
 [System.IO.File]::WriteAllText((Join-Path $QuickDir "Update-Quick.ps1"), $QuickUpdatePs1, (New-Object System.Text.UTF8Encoding($true)))
