@@ -100,9 +100,11 @@ PartyService::Party* PartyService::GetPlayerParty(Player* const apPlayer) noexce
     auto& inviterPartyComponent = apPlayer->GetParty();
     if (inviterPartyComponent.JoinedPartyId)
     {
-        const auto partyIt = m_parties.find(*inviterPartyComponent.JoinedPartyId);
+        // tsl::hopscotch-map >= 2.3.1 exposes a const value_type through iterator->second; the mutable
+        // reference is value(). (The v3.1.7 tag was built against an older cached package.)
+        auto partyIt = m_parties.find(*inviterPartyComponent.JoinedPartyId);
         if (partyIt != m_parties.end())
-            return &partyIt->second;
+            return &partyIt.value();
     }
 
     return nullptr;

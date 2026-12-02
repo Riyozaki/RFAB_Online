@@ -445,7 +445,7 @@ bool CharacterService::RequestServerAssignment(const entt::entity aEntity) const
                 if (!pTint)
                     continue;
 
-                FaceGenTints::Entry entry{};
+                Tints::Entry entry{};
                 entry.Alpha = pTint->alpha;
                 entry.Color = pTint->color;
                 entry.Type = pTint->type;
