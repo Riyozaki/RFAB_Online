@@ -423,3 +423,71 @@ TEST_CASE("v3.1.7-arena client: RFAB.dll PerkPlacement bounds guard is installed
         CHECK(discCpp.find("#include <Interface/Menus/SkillsMenu.h>") != std::string::npos);
     }
 }
+
+TEST_CASE("v3.1.7-arena client: coordinated save/load audit fixes (two-player first checkpoint, early host-gate release)", "[rfab][v317][stability]")
+{
+    const auto root = FindV311RepoRoot();
+    REQUIRE(!root.empty());
+    const std::string svcCpp = LoadV311RepoFile(root, "Code/client/Services/CoordinatedSaveService.cpp");
+    const std::string svcH = LoadV311RepoFile(root, "Code/client/Services/CoordinatedSaveService.h");
+    const std::string srvCpp = LoadV311RepoFile(root, "Code/server/Services/SaveSnapshotService.cpp");
+    SECTION("initial party checkpoint fires with ONE other player (PartyService::GetPlayers() excludes self)")
+    {
+        const auto initPos = svcCpp.find("if (!m_initialPartyCheckpointSent &&");
+        REQUIRE(initPos != std::string::npos);
+        const auto bodyPos = svcCpp.find("m_partyCheckpointSettleSec += acEvent.Delta", initPos);
+        REQUIRE(bodyPos != std::string::npos);
+        const std::string cond = svcCpp.substr(initPos, bodyPos - initPos);
+        CHECK(cond.find("GetPlayers().size() >= 2") == std::string::npos);
+        CHECK(cond.find("!m_world.GetPartyService().GetPlayers().empty()") != std::string::npos);
+    }
+    SECTION("guest remembers an early host-gate release and skips the 6 s discovery hold")
+    {
+        CHECK(svcH.find("std::optional<uint64_t> m_releasedHostGateEpoch{};") != std::string::npos);
+        CHECK(svcH.find("#include <optional>") != std::string::npos);
+        const auto commitPos = svcCpp.find("void CoordinatedSaveService::OnNotifyCommitSave(const NotifyCommitSave& acMessage) noexcept");
+        REQUIRE(commitPos != std::string::npos);
+        const auto recordPos = svcCpp.find("m_releasedHostGateEpoch = CoopCheckpoint::DecodeReloadBarrierEpoch(acMessage.EpochId);", commitPos);
+        const auto releasePos = svcCpp.find("ReleaseGuestWorldDiscoveryHold();", commitPos);
+        CHECK(recordPos != std::string::npos);
+        CHECK(recordPos < releasePos);
+        const auto readyPos = svcCpp.find("void CoordinatedSaveService::CompleteLiveWorldReloadAfterEngineReady() noexcept");
+        REQUIRE(readyPos != std::string::npos);
+        const auto earlyPos = svcCpp.find("if (m_releasedHostGateEpoch == m_activeReloadBarrierEpoch)\r\n            ReleaseGuestWorldDiscoveryHold();", readyPos);
+        CHECK(earlyPos != std::string::npos);
+        const auto execPos = svcCpp.find("void CoordinatedSaveService::OnNotifyExecuteLoad(const NotifyExecuteLoad& acMessage) noexcept");
+        REQUIRE(execPos != std::string::npos);
+        const auto epochPos = svcCpp.find("m_activeReloadBarrierEpoch = acMessage.EpochId;", execPos);
+        const auto resetPos = svcCpp.find("m_releasedHostGateEpoch.reset();", execPos);
+        CHECK(epochPos != std::string::npos);
+        CHECK(resetPos != std::string::npos);
+        CHECK(epochPos < resetPos);
+        const auto connPos = svcCpp.find("void CoordinatedSaveService::OnConnected(const ConnectedEvent&) noexcept");
+        const auto discPos = svcCpp.find("void CoordinatedSaveService::OnDisconnected(const DisconnectedEvent&) noexcept");
+        CHECK(svcCpp.find("m_releasedHostGateEpoch.reset();", connPos) < execPos);
+        CHECK(svcCpp.find("m_releasedHostGateEpoch.reset();", discPos) < execPos);
+    }
+    SECTION("pre-checkpoint manual F9 no longer claims the party died")
+    {
+        const auto msgPos = srvCpp.find("fallbackLoad.Message = aIsPartyWipe");
+        CHECK(msgPos != std::string::npos);
+    }
+}
+
+TEST_CASE("v3.1.7-arena client: unequip hook is wired to the loop breaker (carriage freeze / equipment event flood)", "[rfab][v317][stability]")
+{
+    const auto root = FindV311RepoRoot();
+    REQUIRE(!root.empty());
+    const std::string eq = LoadV311RepoFile(root, "Code/client/Games/Skyrim/EquipManager.cpp");
+    CHECK(eq.find("#include <CoopEquipGuard.h>") != std::string::npos);
+    CHECK(eq.find("thread_local CoopEquipGuard::UnequipRetryGuard s_unequipRetryGuard;") != std::string::npos);
+    const auto unhookPos = eq.find("TP_MAKE_THISCALL(UnEquipHook, EquipManager, Actor* apActor, TESForm* apItem, EquipData* apData)");
+    const auto hookPos = eq.find("TP_MAKE_THISCALL(EquipHook, EquipManager, Actor* apActor, TESForm* apItem, EquipData* apData)");
+    REQUIRE(unhookPos != std::string::npos);
+    REQUIRE(hookPos != std::string::npos);
+    CHECK(eq.find("s_unequipRetryGuard.Evaluate(apActor->formID, apItem->formID, SteadyMilliseconds(), cRefuse, cReport);", unhookPos) != std::string::npos);
+    CHECK(eq.find("s_unequipRetryGuard.NoteEquip();", hookPos) != std::string::npos);
+    // The refused path must return before the engine call, and the decision must gate both the engine call and the event.
+    CHECK(eq.find("if (!cDecision.AllowEngineCall)", unhookPos) != std::string::npos);
+    CHECK(eq.find("if (cDecision.EmitNetworkEvent)", unhookPos) != std::string::npos);
+}

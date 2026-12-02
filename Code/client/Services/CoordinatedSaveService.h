@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_set>
 
@@ -137,6 +138,8 @@ private:
     double m_lastInterceptNoticeCooldownSec{0.0};
 
     uint64_t m_lastCommittedEpoch{0};
+    /** Epoch of the WorldReloadBarrier whose Host-gate release (NotifyCommitSave, barrier bit) we already received. */
+    std::optional<uint64_t> m_releasedHostGateEpoch{};
     std::string m_lastCommittedSlot{};
     std::string m_lastWrittenCoopSlot{};
     std::unordered_set<std::string> m_writtenSlotsInSession{};

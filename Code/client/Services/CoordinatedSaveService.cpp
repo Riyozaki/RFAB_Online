@@ -553,6 +553,7 @@ bool CoordinatedSaveService::HandleEngineLoadAttempt(const char* acpFileName) no
 void CoordinatedSaveService::OnConnected(const ConnectedEvent&) noexcept
 {
     const bool reconnectedAfterAuthorizedLoad = m_wasAutoReconnecting;
+    m_releasedHostGateEpoch.reset();
 
     m_pendingSaveSlot.clear();
     m_pendingSaveEpochId = 0;
@@ -594,6 +595,7 @@ void CoordinatedSaveService::OnConnected(const ConnectedEvent&) noexcept
 
 void CoordinatedSaveService::OnDisconnected(const DisconnectedEvent&) noexcept
 {
+    m_releasedHostGateEpoch.reset();
     // Safety net: if a physical Wi-Fi/UDP blip occurred mid-reload, allow automatic reconnect once
     // the engine finishes loading.
     if ((m_liveSessionWorldReloadInFlight || m_postReloadSyncPending) && m_transport.HasLastServerEndpoint())
@@ -699,6 +701,10 @@ void CoordinatedSaveService::CompleteLiveWorldReloadAfterEngineReady() noexcept
             "[RFAB WorldReloadBarrier] Guest completed live-socket .ess reload '{}' (Epoch={}), awaiting Host barrier gate",
             m_activeReloadBarrierSlot,
             m_activeReloadBarrierEpoch);
+        // Host finished first and the server already released the gate for this very barrier: do not
+        // hold VisitForms() for the 6 s cap, release right away.
+        if (m_releasedHostGateEpoch == m_activeReloadBarrierEpoch)
+            ReleaseGuestWorldDiscoveryHold();
     }
 }
 
@@ -903,7 +909,10 @@ void CoordinatedSaveService::OnUpdate(const UpdateEvent& acEvent) noexcept
         !m_pendingPreJoinBackup &&
         !IsLoadingMenuOpen() &&
         IsLocalPlayerAuthorizedLeader() &&
-        m_world.GetPartyService().GetPlayers().size() >= 2)
+        // PartyService::GetPlayers() lists OTHER players only (the server excludes the recipient from
+        // NotifyPlayerList/NotifyPlayerJoined), so host + one friend is exactly one entry: the previous
+        // `>= 2` never fired for a two-player session and no automatic first checkpoint was written.
+        !m_world.GetPartyService().GetPlayers().empty())
     {
         m_partyCheckpointSettleSec += acEvent.Delta;
         if (m_partyCheckpointSettleSec >= 5.0)
@@ -974,6 +983,10 @@ void CoordinatedSaveService::OnNotifyCommitSave(const NotifyCommitSave& acMessag
 {
     if (CoopCheckpoint::IsReloadBarrierEpoch(acMessage.EpochId))
     {
+        // Remember the release even while we are still inside our own .ess load: when the host loaded
+        // faster this message arrives before m_waitingForHostBarrierRelease is raised and used to be
+        // dropped, leaving the guest holding NPC discovery for the full 6 s cap.
+        m_releasedHostGateEpoch = CoopCheckpoint::DecodeReloadBarrierEpoch(acMessage.EpochId);
         ReleaseGuestWorldDiscoveryHold();
         if (!acMessage.Message.empty())
             Utils::ShowHudMessage(acMessage.Message);
@@ -1185,6 +1198,7 @@ void CoordinatedSaveService::OnNotifyExecuteLoad(const NotifyExecuteLoad& acMess
     m_waitingForHostBarrierRelease = false;
     m_activeReloadBarrierEpoch = acMessage.EpochId;
     m_activeReloadBarrierSlot = targetSlot;
+    m_releasedHostGateEpoch.reset();
     m_deferredLoadMenuCloseFrames = statsWasOpen ? 15 : 0;
 
     // Immediately gate incoming remote actor materialization before `ExecuteDirectLoadFromProcessEvents` runs.

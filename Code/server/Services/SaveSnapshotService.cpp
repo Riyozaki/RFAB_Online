@@ -1626,7 +1626,9 @@ bool SaveSnapshotService::TriggerRollbackToLatest(bool aIsPartyWipe) noexcept
             fallbackLoad.HasRestoreInventory = true;
             fallbackLoad.RestoreInventory = pBaseline->CurrentInventory;
         }
-        fallbackLoad.Message = String("RFAB Online: Отряд пал — возврат к стартовой точке сессии");
+        fallbackLoad.Message = aIsPartyWipe
+            ? String("RFAB Online: Отряд пал — возврат к стартовой точке сессии")
+            : String("RFAB Online: Чекпоинтов в этой сессии ещё нет — возврат к стартовой точке сессии");
         pPlayer->Send(fallbackLoad);
     }
 
