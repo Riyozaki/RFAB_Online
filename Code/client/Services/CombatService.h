@@ -6,6 +6,7 @@ struct UpdateEvent;
 struct ProjectileLaunchedEvent;
 struct NotifyProjectileLaunch;
 struct HitEvent;
+struct Actor;
 
 /**
  * @brief Responsible for projectiles, combat agro, etc.
@@ -24,6 +25,12 @@ protected:
     void OnProjectileLaunchedEvent(const ProjectileLaunchedEvent& acEvent) const noexcept;
     void OnNotifyProjectileLaunch(const NotifyProjectileLaunch& acMessage) const noexcept;
     void OnHitEvent(const HitEvent& acEvent) const noexcept;
+    /**
+     * @brief Applies a co-op smart-threat decision: locks the NPC onto apTarget for the anti-ping-pong window,
+     *        retargets its CombatController and starts combat if it was still calm. Shared by local hits,
+     *        remote-peer hits (routed through HitEvent by ActorValueService) and the proximity scan.
+     */
+    void EngageCoopCombatTarget(Actor* apNpc, Actor* apTarget, entt::entity aNpcEntity, const char* apReason) const noexcept;
 
     void RunTargetUpdates(const float acDelta) const noexcept;
 

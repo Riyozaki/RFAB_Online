@@ -6,6 +6,8 @@
 
 #include <Services/ActorValueService.h>
 #include <CoopWorldStabilizer.h>
+#include <Events/HitEvent.h>
+#include <Services/RunnerService.h>
 #include <World.h>
 #include <Forms/ActorValueInfo.h>
 #include <Games/Overrides.h>
@@ -447,10 +449,24 @@ void ActorValueService::OnHealthChangeBroadcast(const NotifyHealthChangeBroadcas
     {
         if (acMessage.SourceServerId != 0 && (acMessage.DeltaHealth < 0.0f || acMessage.StaggerMagnitude > 0.05f))
         {
-            if (Actor* pAttacker = Utils::GetByServerId<Actor>(acMessage.SourceServerId);
-                pAttacker && !pActor->IsInCombat())
+            Actor* pAttacker = Utils::GetByServerId<Actor>(acMessage.SourceServerId);
+            if (pAttacker)
             {
-                pActor->StartCombatEx(pAttacker);
+                const auto* pAttackerExt = pAttacker->GetExtension();
+                if (pAttackerExt && pAttackerExt->IsPlayer())
+                {
+                    // Party-peer damage (weapon, arrow or spell) is applied here through ForceActorValue on the
+                    // authoritative owner's client and never passes through Actor::DamageActor, so
+                    // CombatService::OnHitEvent never saw it. A peer striking an NPC that was already fighting
+                    // the local player, a follower or a stale/lost target therefore produced ZERO aggro response.
+                    // Route it through the same smart threat policy as a local hit: wake calm NPCs, pull aggro
+                    // off dead/downed/lost or much farther targets, respect the anti-ping-pong lock window.
+                    World::Get().GetRunner().Trigger(HitEvent(pAttacker->formID, pActor->formID));
+                }
+                else if (!pActor->IsInCombat())
+                {
+                    pActor->StartCombatEx(pAttacker);
+                }
             }
         }
 

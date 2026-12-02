@@ -296,17 +296,31 @@ void CombatService::OnHitEvent(const HitEvent& acEvent) const noexcept
 
     if (!RfabCompat::ShouldSwitchCoopCombatTarget(decision))
         return;
-
-    auto& combatComp = m_world.emplace_or_replace<CombatComponent>(hitteeEntity, acEvent.HitterId);
-    combatComp.Timer = 4.0f;
-    if (auto* pExt = pHittee->GetExtension())
-        pExt->SetCombatTargetLock(true);
-
-    pHittee->SetCombatTargetEx(pHitter);
-    if (!pHittee->IsInCombat())
-        pHittee->StartCombat(pHitter);
+    EngageCoopCombatTarget(pHittee, pHitter, hitteeEntity, "hit");
 }
-
+void CombatService::EngageCoopCombatTarget(Actor* apNpc, Actor* apTarget, entt::entity aNpcEntity, const char* apReason) const noexcept
+{
+    if (!apNpc || !apTarget || aNpcEntity == entt::null)
+        return;
+    auto& combatComp = m_world.emplace_or_replace<CombatComponent>(aNpcEntity, apTarget->formID);
+    combatComp.Timer = 4.0f;
+    if (auto* pExt = apNpc->GetExtension())
+        pExt->SetCombatTargetLock(true);
+    apNpc->SetCombatTargetEx(apTarget);
+    const bool wasInCombat = apNpc->IsInCombat();
+    if (!wasInCombat)
+        apNpc->StartCombat(apTarget);
+    const auto* pTargetExt = apTarget->GetExtension();
+    const char* targetKind = "npc";
+    if (pTargetExt)
+        targetKind = pTargetExt->IsRemotePlayer() ? "remote-player" : (pTargetExt->IsLocalPlayer() ? "local-player" : "npc");
+    const float dx = apNpc->position.x - apTarget->position.x;
+    const float dy = apNpc->position.y - apTarget->position.y;
+    const float dz = apNpc->position.z - apTarget->position.z;
+    spdlog::info("[coop-aggro] {} npc={:X} was={} -> target={:X} ({}) dist={:.0f}",
+                 apReason, apNpc->formID, wasInCombat ? "in-combat" : "calm", apTarget->formID, targetKind,
+                 std::sqrt(dx * dx + dy * dy + dz * dz));
+}
 void CombatService::RunTargetUpdates(const float acDelta) const noexcept
 {
     if (!m_transport.IsConnected() || acDelta <= 0.0f)
@@ -347,46 +361,66 @@ void CombatService::RunTargetUpdates(const float acDelta) const noexcept
     for (const auto entity : toRemove)
         m_world.remove<CombatComponent>(entity);
 
-    // Symmetric party proximity aggro wakeup (every 750ms):
-    // When Host owns an active hostile enemy's AI while standing 30-50m back and Guest walks right in
-    // front of that enemy, Skyrim's native Aggro Radius Behavior primarily evaluates 0x14 rather than
-    // 0xFF00xxxx clones. Wake combat symmetrically against nearby non-sneaking, non-downed party peers
-    // while strictly skipping sleeping/furniture Draugr, ethereal/statue actors (`IsGhost`), and scenes.
+    // Symmetric co-op proximity aggro wakeup + in-combat threat re-evaluation (every 750 ms):
+    // Skyrim's native Aggro Radius Behavior primarily evaluates 0x14 rather than 0xFF00xxxx clones, so a
+    // locally-owned hostile never notices a party peer walking right up to it on its own. Two blind spots made
+    // peers effectively invisible to enemies:
+    //  1) Calm NPCs were woken, but NPCs already `IsInCombat()` (fighting the local player 40 m away, a follower,
+    //     a summon, another NPC, or stuck in a lost-target search) were skipped forever.
+    //  2) Remote-peer damage never reached CombatService::OnHitEvent on the owner's client: it is applied via
+    //     ActorValueService (ForceActorValue), not Actor::DamageActor. ActorValueService now routes player-sourced
+    //     health deltas through HitEvent so the same smart threat policy runs for peer hits.
+    // The in-combat branch applies RfabCompat::ShouldSwitchCoopCombatTarget exactly like hits: pull aggro onto a
+    // nearby peer when the current target is lost/dead/downed or significantly farther (220u margin), while still
+    // skipping sleeping/furniture Draugr, ethereal/statue actors (`IsGhost`), scenes, sneaking and downed peers.
     static float s_peerProximityScanAccumSec = 0.0f;
     s_peerProximityScanAccumSec += acDelta;
     if (s_peerProximityScanAccumSec < 0.75f)
         return;
     s_peerProximityScanAccumSec = 0.0f;
-
     PlayerCharacter* pLocalPlayer = PlayerCharacter::Get();
     if (!pLocalPlayer)
         return;
-
     TiltedPhoques::Vector<uint32_t> peerFormIds;
     m_world.GetRfabAdapterService().CollectPartyPeerActorFormIds(peerFormIds);
     if (peerFormIds.empty())
         return;
-
+    auto calcDist = [](const Actor* a, const Actor* b) noexcept -> float
+    {
+        if (!a || !b)
+            return 0.0f;
+        const float dx = a->position.x - b->position.x;
+        const float dy = a->position.y - b->position.y;
+        const float dz = a->position.z - b->position.z;
+        return std::sqrt(dx * dx + dy * dy + dz * dz);
+    };
+    uint32_t scannedNpcs = 0, inCombatNpcs = 0, wokeNpcs = 0, retargetedNpcs = 0;
     auto localActors = m_world.view<FormIdComponent, LocalComponent>();
     for (const entt::entity npcEntity : localActors)
     {
         const uint32_t npcFormId = localActors.get<FormIdComponent>(npcEntity).Id;
         if (npcFormId == 0 || npcFormId == 0x14)
             continue;
-
         Actor* pNpc = Cast<Actor>(TESForm::GetById(npcFormId));
         if (!pNpc || !pNpc->GetNiNode() || pNpc->IsStillLoading() || pNpc->IsDeleted())
             continue;
-
         const auto* pNpcExt = pNpc->GetExtension();
         const bool isNpcPlayer = pNpcExt && pNpcExt->IsPlayer();
         const bool isTeammateOrCommanded =
             pNpc->IsPlayerTeammate() || pNpc->IsPlayerSummon() || pNpc->IsCommandedActor();
-        if (pNpc->IsDead() || pNpc->IsInCombat() || isNpcPlayer || isTeammateOrCommanded)
+        if (pNpc->IsDead() || isNpcPlayer || isTeammateOrCommanded)
             continue;
         if (pNpc->IsGhost() || pNpc->GetOccupiedFurniture() != nullptr || pNpc->IsSpeakingInScene())
             continue;
-
+        ++scannedNpcs;
+        const bool npcInCombat = pNpc->IsInCombat();
+        inCombatNpcs += npcInCombat ? 1u : 0u;
+        Actor* pCurrentTarget = npcInCombat ? pNpc->GetCombatTarget() : nullptr;
+        if (npcInCombat && !pCurrentTarget && pNpc->pCombatController && pNpc->pCombatController->targetHandle != 0)
+            pCurrentTarget = Cast<Actor>(TESObjectREFR::GetByHandle(pNpc->pCombatController->targetHandle));
+        if (pCurrentTarget && (pCurrentTarget->IsDeleted() || pCurrentTarget->IsStillLoading()))
+            pCurrentTarget = nullptr;
+        const bool hasTargetLock = m_world.any_of<CombatComponent>(npcEntity) || (pNpcExt && pNpcExt->HasCombatTargetLock());
         for (const uint32_t peerFormId : peerFormIds)
         {
             Actor* pPeer = Cast<Actor>(TESForm::GetById(peerFormId));
@@ -396,20 +430,16 @@ void CombatService::RunTargetUpdates(const float acDelta) const noexcept
                 continue;
             if (!pNpc->GetWorldSpace() && pPeer->parentCell != pNpc->parentCell)
                 continue;
-
             const float dx = pPeer->position.x - pNpc->position.x;
             const float dy = pPeer->position.y - pNpc->position.y;
             const float absDz = std::abs(pPeer->position.z - pNpc->position.z);
             const float planarDistSq = dx * dx + dy * dy;
             if (planarDistSq > (570.0f * 570.0f) || absDz > 220.0f)
                 continue;
-
             const bool peerDeadOrDowned =
                 pPeer->IsDead() || pPeer->actorState.IsBleedingOut() || downedService.IsActorDowned(peerFormId);
-            const bool isHostileToParty =
-                pNpc->IsHostileToActor(pPeer) || pNpc->IsHostileToActor(pLocalPlayer);
-
-            if (CoopWorldStabilizer::ShouldWakeLocalHostileNpcForPeer(
+            const bool hostileToPeer = pNpc->IsHostileToActor(pPeer) || pNpc->IsHostileToActor(pLocalPlayer);
+            if (!CoopWorldStabilizer::ShouldWakeLocalHostileNpcForPeer(
                     false,
                     false,
                     false,
@@ -417,16 +447,50 @@ void CombatService::RunTargetUpdates(const float acDelta) const noexcept
                     false,
                     false,
                     false,
-                    isHostileToParty,
+                    hostileToPeer,
                     peerDeadOrDowned,
                     pPeer->actorState.IsSneaking(),
                     pPeer->IsGhost(),
                     planarDistSq,
                     absDz))
+                continue;
+            if (!npcInCombat)
             {
                 pNpc->StartCombatEx(pPeer);
+                ++wokeNpcs;
+                spdlog::info("[coop-aggro] proximity-wake npc={:X} -> peer={:X} dist={:.0f} hostileToPeer={} hostileToLocal={}",
+                             pNpc->formID, pPeer->formID, std::sqrt(planarDistSq), pNpc->IsHostileToActor(pPeer),
+                             pNpc->IsHostileToActor(pLocalPlayer));
                 break;
             }
+            // Already fighting somebody: let the nearby peer pull aggro off a lost/dead/downed or much farther target.
+            RfabCompat::CoopAggroDecisionInput decision{};
+            decision.IsHitteeValidNpc = true;
+            decision.IsHitteeRemote = false;
+            decision.IsHitteeDead = false;
+            decision.IsHitterPlayer = true;
+            decision.IsHitterDowned = peerDeadOrDowned;
+            decision.HasActiveTargetLock = hasTargetLock;
+            decision.IsHitteeInCombat = true;
+            decision.HasValidCurrentTarget = (pCurrentTarget != nullptr);
+            decision.IsCurrentTargetDeadOrDowned =
+                !pCurrentTarget || pCurrentTarget->IsDead() || pCurrentTarget->actorState.IsBleedingOut() ||
+                downedService.IsActorDowned(pCurrentTarget->formID);
+            decision.DistToCurrentTarget = calcDist(pNpc, pCurrentTarget);
+            decision.DistToAttacker = calcDist(pNpc, pPeer);
+            if (!RfabCompat::ShouldSwitchCoopCombatTarget(decision))
+                continue;
+            EngageCoopCombatTarget(pNpc, pPeer, npcEntity, "proximity-retarget");
+            ++retargetedNpcs;
+            break;
         }
+    }
+    static float s_peerScanSummaryAccumSec = 0.0f;
+    s_peerScanSummaryAccumSec += 0.75f;
+    if (s_peerScanSummaryAccumSec >= 30.0f)
+    {
+        s_peerScanSummaryAccumSec = 0.0f;
+        spdlog::info("[coop-aggro] scan peers={} localNpcs={} inCombat={} woke={} retargeted={}",
+                     peerFormIds.size(), scannedNpcs, inCombatNpcs, wokeNpcs, retargetedNpcs);
     }
 }

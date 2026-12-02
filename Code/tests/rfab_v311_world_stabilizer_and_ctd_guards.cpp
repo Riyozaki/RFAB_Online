@@ -12,6 +12,7 @@
 
 #include <common/CoopTeleportGuard.h>
 #include <common/CoopWorldStabilizer.h>
+#include <common/RfabModpackCompat.h>
 
 #include <entt/entt.hpp>
 #include <Server.hpp>
@@ -276,4 +277,74 @@ TEST_CASE("v3.1.1 Source-level regression contracts across all 10 playtest fixes
     CHECK(coordSaveCpp.find("m_pendingSaveRetriesLeft = 24") != std::string::npos);
     CHECK(coordSaveCpp.find("normName != normPreJoin") != std::string::npos);
     CHECK(coordSaveCpp.find("SetActorInventory(") == std::string::npos);
+}
+
+TEST_CASE("v3.1.7-arena co-op aggro: peer proximity and peer damage share the smart threat policy", "[rfab][v317][gameplay]")
+{
+    using RfabCompat::CoopAggroDecisionInput;
+    SECTION("An NPC already fighting a much farther party member pulls aggro onto a peer standing in melee range")
+    {
+        CoopAggroDecisionInput d{};
+        d.IsHitteeValidNpc = true;
+        d.IsHitterPlayer = true;
+        d.IsHitteeInCombat = true;
+        d.HasValidCurrentTarget = true;
+        d.DistToCurrentTarget = 3000.0f; // local player 40 m away
+        d.DistToAttacker = 300.0f;       // peer 4 m away
+        CHECK(RfabCompat::ShouldSwitchCoopCombatTarget(d));
+    }
+    SECTION("Lost / dead / downed current target always releases aggro to a nearby peer, even inside the lock window")
+    {
+        CoopAggroDecisionInput d{};
+        d.IsHitteeValidNpc = true;
+        d.IsHitterPlayer = true;
+        d.IsHitteeInCombat = true;
+        d.HasActiveTargetLock = true;
+        d.HasValidCurrentTarget = false; // search mode, combat controller target handle cleared
+        CHECK(RfabCompat::ShouldSwitchCoopCombatTarget(d));
+        d.HasValidCurrentTarget = true;
+        d.IsCurrentTargetDeadOrDowned = true;
+        CHECK(RfabCompat::ShouldSwitchCoopCombatTarget(d));
+    }
+    SECTION("Anti-ping-pong: active lock, barely closer peer, or a follower tanking next to the NPC keep the current target")
+    {
+        CoopAggroDecisionInput d{};
+        d.IsHitteeValidNpc = true;
+        d.IsHitterPlayer = true;
+        d.IsHitteeInCombat = true;
+        d.HasValidCurrentTarget = true;
+        d.HasActiveTargetLock = true;
+        d.DistToCurrentTarget = 3000.0f;
+        d.DistToAttacker = 300.0f;
+        CHECK_FALSE(RfabCompat::ShouldSwitchCoopCombatTarget(d));
+        d.HasActiveTargetLock = false;
+        d.DistToCurrentTarget = 500.0f; // 700 < 500 is false: peer is not significantly closer
+        d.DistToAttacker = 400.0f;
+        CHECK_FALSE(RfabCompat::ShouldSwitchCoopCombatTarget(d));
+        d.DistToCurrentTarget = 150.0f; // follower/ally tanking in melee: never yanked onto a peer 400u away
+        d.DistToAttacker = 400.0f;
+        CHECK_FALSE(RfabCompat::ShouldSwitchCoopCombatTarget(d));
+        d.IsHitterDowned = true; // never retarget onto a downed peer
+        d.DistToCurrentTarget = 3000.0f;
+        d.DistToAttacker = 300.0f;
+        CHECK_FALSE(RfabCompat::ShouldSwitchCoopCombatTarget(d));
+    }
+    SECTION("Static audit: peer damage is routed through HitEvent and the proximity scan re-evaluates in-combat NPCs")
+    {
+        const auto root = FindV311RepoRoot();
+        REQUIRE(!root.empty());
+        const std::string avSvcCpp = LoadV311RepoFile(root, "Code/client/Services/Generic/ActorValueService.cpp");
+        CHECK(avSvcCpp.find("World::Get().GetRunner().Trigger(HitEvent(pAttacker->formID, pActor->formID));") != std::string::npos);
+        // The calm-only gate that made peer hits on an already-fighting NPC a no-op must be gone:
+        CHECK(avSvcCpp.find("pAttacker && !pActor->IsInCombat())") == std::string::npos);
+        const std::string combatCpp = LoadV311RepoFile(root, "Code/client/Services/Generic/CombatService.cpp");
+        CHECK(combatCpp.find("void CombatService::EngageCoopCombatTarget(") != std::string::npos);
+        CHECK(combatCpp.find("EngageCoopCombatTarget(pHittee, pHitter, hitteeEntity, \"hit\");") != std::string::npos);
+        CHECK(combatCpp.find("EngageCoopCombatTarget(pNpc, pPeer, npcEntity, \"proximity-retarget\");") != std::string::npos);
+        CHECK(combatCpp.find("ShouldWakeLocalHostileNpcForPeer(") != std::string::npos);
+        // In-combat NPCs must no longer be filtered out before the peer loop:
+        CHECK(combatCpp.find("if (pNpc->IsDead() || pNpc->IsInCombat() || isNpcPlayer || isTeammateOrCommanded)") == std::string::npos);
+        const std::string combatH = LoadV311RepoFile(root, "Code/client/Services/CombatService.h");
+        CHECK(combatH.find("void EngageCoopCombatTarget(Actor* apNpc, Actor* apTarget, entt::entity aNpcEntity, const char* apReason) const noexcept;") != std::string::npos);
+    }
 }
