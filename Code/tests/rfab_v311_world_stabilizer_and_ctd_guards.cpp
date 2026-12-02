@@ -391,3 +391,35 @@ TEST_CASE("v3.1.7-arena client: no per-frame discovery error flood, QuickEdit-pr
         CHECK(pkgCpp.find("DIAG_RFAB_HANG.bat") != std::string::npos);
     }
 }
+
+TEST_CASE("v3.1.7-arena client: RFAB.dll PerkPlacement bounds guard is installed even with SkyrimSoulsRE active", "[rfab][v317][stability]")
+{
+    const auto root = FindV311RepoRoot();
+    REQUIRE(!root.empty());
+    const std::string uiCpp = LoadV311RepoFile(root, "Code/client/Games/Skyrim/Interface/UI.cpp");
+    const std::string discCpp = LoadV311RepoFile(root, "Code/client/Services/Generic/DiscoveryService.cpp");
+    SECTION("StatsMenu creator installs the guard before the SkyrimSoulsRE early-return")
+    {
+        const auto creatorPos = uiCpp.find("IMenu* WrappedMenuCreator(UIMessage* apMessage)");
+        const auto guardPos = uiCpp.find("ApplyRfabDllPerkPlacementBoundsFixPostSkse();", creatorPos);
+        const auto soulsPos = uiCpp.find("if (IsSkyrimSoulsRuntimeActive())\r\n        return pMenu;", creatorPos);
+        REQUIRE(creatorPos != std::string::npos);
+        REQUIRE(guardPos != std::string::npos);
+        REQUIRE(soulsPos != std::string::npos);
+        CHECK(creatorPos < guardPos);
+        CHECK(guardPos < soulsPos);
+        // Hook_UI_Register retries the idempotent patcher on every call (first call may precede RFAB.dll load).
+        const auto hookPos = uiCpp.find("static void Hook_UI_Register(UI* apSelf, const char* apMenuName, UI::TCreate* apCreate)");
+        const auto retryPos = uiCpp.find("ApplyRfabDllPerkPlacementBoundsFixPostSkse();", hookPos);
+        CHECK(hookPos != std::string::npos);
+        CHECK(retryPos != std::string::npos);
+    }
+    SECTION("Save-game load (always post-SKSE) installs the guard as well")
+    {
+        const auto loadPos = discCpp.find("BSTEventResult DiscoveryService::OnEvent(const TESLoadGameEvent*");
+        const auto guardPos = discCpp.find("ApplyRfabDllPerkPlacementBoundsFixPostSkse();", loadPos);
+        CHECK(loadPos != std::string::npos);
+        CHECK(guardPos != std::string::npos);
+        CHECK(discCpp.find("#include <Interface/Menus/SkillsMenu.h>") != std::string::npos);
+    }
+}

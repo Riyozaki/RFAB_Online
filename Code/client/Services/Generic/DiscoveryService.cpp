@@ -17,6 +17,7 @@
 #include <Events/GridCellChangeEvent.h>
 #include <Events/CellChangeEvent.h>
 #include <Events/LocationChangeEvent.h>
+#include <Interface/Menus/SkillsMenu.h>
 #include <Events/ConnectedEvent.h>
 #include <Events/ConnectionErrorEvent.h>
 
@@ -381,6 +382,9 @@ void DiscoveryService::OnConnected(const ConnectedEvent& acEvent) noexcept
 BSTEventResult DiscoveryService::OnEvent(const TESLoadGameEvent*, const EventDispatcher<TESLoadGameEvent>*)
 {
     spdlog::info("Finished loading, triggering visit cell and fresh actor discovery");
+    // Guaranteed post-SKSE point: make sure RFAB.dll's PerkPlacement loop guard is installed before the player can
+    // open StatsMenu (see SkillsMenu.cpp); no-op once resolved.
+    ApplyRfabDllPerkPlacementBoundsFixPostSkse();
 
     // RFAB Online: RFAB runs hundreds of Requiem/SKSE plugins by design.
     // Only warn if SkyrimTogether.esp itself was not enabled in MO2's load order;

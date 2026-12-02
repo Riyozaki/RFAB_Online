@@ -128,9 +128,18 @@ IMenu* WrappedMenuCreator(UIMessage* apMessage)
     // keeping StatsMenu paused (`bStatsMenu = false` in RFAB's SkyrimSoulsRE.ini) for CustomSkills.dll / RFAB.dll.
     // Stripping kPausesGame here before SkyrimSoulsRE::CreateMenu sees the menu breaks TweenMenu (`Tab`)
     // unpause accounting and crashes StatsMenu (`Skills`)!
+    if (std::strcmp(kAllowList[Index], "StatsMenu") == 0)
+    {
+        // RFAB.dll's PerkPlacementMenuOpenCloseManager::ProcessEvent fires right after this menu opens. Its
+        // ActorValueList walk has no upper bound and no NULL children._data check: the overrun either crashes
+        // (AV in the BSTArray copy ctor) or asks for a ~20 GB allocation = 'the game hangs when opening Skills'.
+        // Install the bounds guard NOW. This creator runs long after SKSE loaded RFAB.dll, whereas the first
+        // UI::Register call can happen before the plugin is in memory: the patcher then returns silently and,
+        // with SkyrimSoulsRE active, ShouldKeepStatsMenuPausedRuntime() is never reached to retry it.
+        ApplyRfabDllPerkPlacementBoundsFixPostSkse();
+    }
     if (IsSkyrimSoulsRuntimeActive())
         return pMenu;
-
     if (std::strcmp(kAllowList[Index], "StatsMenu") == 0 && ShouldKeepStatsMenuPaused())
         return pMenu;
 
@@ -160,6 +169,8 @@ static TUI_Register* Real_UI_Register = nullptr;
 
 static void Hook_UI_Register(UI* apSelf, const char* apMenuName, UI::TCreate* apCreate)
 {
+    // Idempotent: resolves once RFAB.dll is loaded (Hook_UI_Register may run before StartSKSE() loads it).
+    ApplyRfabDllPerkPlacementBoundsFixPostSkse();
     if (!s_postSkseUiInitDone)
     {
         s_postSkseUiInitDone = true;
