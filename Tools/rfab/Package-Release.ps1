@@ -116,6 +116,10 @@ Copy-Item -LiteralPath (Join-Path $RepoRoot "Tools\rfab\Collect-RfabReport.ps1")
           -Destination (Join-Path $StageTools "Collect-RfabReport.ps1") -Force
 Copy-Item -LiteralPath (Join-Path $RepoRoot "COLLECT_RFAB_REPORT.bat") `
           -Destination (Join-Path $StageRoot "COLLECT_RFAB_REPORT.bat") -Force
+Copy-Item -LiteralPath (Join-Path $RepoRoot "Tools\rfab\Capture-RfabHang.ps1") `
+          -Destination (Join-Path $StageTools "Capture-RfabHang.ps1") -Force
+Copy-Item -LiteralPath (Join-Path $RepoRoot "DIAG_RFAB_HANG.bat") `
+          -Destination (Join-Path $StageRoot "DIAG_RFAB_HANG.bat") -Force
 
 Write-Host "==> [4/6] Running PE64 Transitive DLL Import Auto-Bundler & Integrity Gate..." -ForegroundColor Cyan
 $XmakePkgDir = Join-Path $env:LOCALAPPDATA ".xmake\packages"
@@ -210,6 +214,9 @@ if (-not (Test-Path -LiteralPath (Join-Path $MockRfab "START_RFAB_SERVER.bat")))
 $CollectorInstalled = Join-Path $MockRfab "Collect-RfabReport.ps1"
 if (-not (Test-Path -LiteralPath $CollectorInstalled)) { throw "Collect-RfabReport.ps1 was not installed into <RfabDir>!" }
 if (-not (Test-Path -LiteralPath (Join-Path $MockRfab "COLLECT_RFAB_REPORT.bat"))) { throw "COLLECT_RFAB_REPORT.bat was not installed into <RfabDir>!" }
+# Hang diagnostics tool must be installed next to the report collector (<RfabDir>); it is only run on demand.
+if (-not (Test-Path -LiteralPath (Join-Path $MockRfab "Capture-RfabHang.ps1"))) { throw "Capture-RfabHang.ps1 was not installed into <RfabDir>!" }
+if (-not (Test-Path -LiteralPath (Join-Path $MockRfab "DIAG_RFAB_HANG.bat"))) { throw "DIAG_RFAB_HANG.bat was not installed into <RfabDir>!" }
 $CollectOut = Join-Path $StageOuter "report_e2e_out"
 $ErrorActionPreference = "Continue"
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $CollectorInstalled -GameRoot $MockRfab -OutDir $CollectOut -NoUi
@@ -255,6 +262,8 @@ foreach ($qf in @("SkyrimSE.exe", "SkyrimTogether.exe", "EarlyLoad.dll", "TPProc
 Copy-Item -LiteralPath (Join-Path $StageMo2 "SkyrimTogether.esp") -Destination (Join-Path $QuickDir "SkyrimTogether.esp") -Force
 Copy-Item -LiteralPath (Join-Path $StageTools "Collect-RfabReport.ps1") -Destination (Join-Path $QuickDir "Collect-RfabReport.ps1") -Force
 Copy-Item -LiteralPath (Join-Path $StageRoot "COLLECT_RFAB_REPORT.bat") -Destination (Join-Path $QuickDir "COLLECT_RFAB_REPORT.bat") -Force
+Copy-Item -LiteralPath (Join-Path $StageTools "Capture-RfabHang.ps1") -Destination (Join-Path $QuickDir "Capture-RfabHang.ps1") -Force
+Copy-Item -LiteralPath (Join-Path $StageRoot "DIAG_RFAB_HANG.bat") -Destination (Join-Path $QuickDir "DIAG_RFAB_HANG.bat") -Force
 if (Test-Path -LiteralPath (Join-Path $StageMo2 "SkyrimTogetherQuestPatches.esp")) {
     Copy-Item -LiteralPath (Join-Path $StageMo2 "SkyrimTogetherQuestPatches.esp") -Destination (Join-Path $QuickDir "SkyrimTogetherQuestPatches.esp") -Force
 }
@@ -522,7 +531,7 @@ if (Test-Path -LiteralPath $StartBat) {
     Write-Host "  [OK] Fresh RFAB Online Server started on port 10578!" -ForegroundColor Green
 }
 # Refresh the log/report collector in the game root (zip with client/server logs -> Desktop)
-foreach ($cf in @("Collect-RfabReport.ps1", "COLLECT_RFAB_REPORT.bat")) {
+foreach ($cf in @("Collect-RfabReport.ps1", "COLLECT_RFAB_REPORT.bat", "Capture-RfabHang.ps1", "DIAG_RFAB_HANG.bat")) {
     $cSrc = Join-Path $SrcDir $cf
     if (Test-Path -LiteralPath $cSrc) { Copy-Item -LiteralPath $cSrc -Destination (Join-Path $GameRoot $cf) -Force }
 }

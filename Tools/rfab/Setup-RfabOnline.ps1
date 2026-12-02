@@ -1304,6 +1304,14 @@ if (Test-Path -LiteralPath $CollectorSrc) {
     [System.IO.File]::WriteAllText((Join-Path $RfabDir "COLLECT_RFAB_REPORT.bat"), $CollectBat, [System.Text.Encoding]::ASCII)
     Write-Ok "Сборщик отчёта о проблеме (логи -> zip на рабочем столе): $(Join-Path $RfabDir 'COLLECT_RFAB_REPORT.bat')"
 }
+# Hang diagnostics: thread stacks + minidump of a frozen game via cdb.exe (Windows SDK Debuggers), run on demand.
+$HangSrc = Join-Path $PSScriptRoot "Capture-RfabHang.ps1"
+if (Test-Path -LiteralPath $HangSrc) {
+    Copy-Item -LiteralPath $HangSrc -Destination (Join-Path $RfabDir "Capture-RfabHang.ps1") -Force
+    $HangBat = "@echo off`r`nchcp 65001 >nul`r`ntitle RFAB Online - hang diagnostics`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0Capture-RfabHang.ps1`" %*`r`necho.`r`npause`r`n"
+    [System.IO.File]::WriteAllText((Join-Path $RfabDir "DIAG_RFAB_HANG.bat"), $HangBat, [System.Text.Encoding]::ASCII)
+    Write-Ok "Диагностика зависаний (стеки потоков + minidump): $(Join-Path $RfabDir 'DIAG_RFAB_HANG.bat')"
+}
 
 Write-Host "`n==============================================================" -ForegroundColor Green
 Write-Host "  УСПЕШНО! Чистая установка RFAB Online завершена!            " -ForegroundColor Green
