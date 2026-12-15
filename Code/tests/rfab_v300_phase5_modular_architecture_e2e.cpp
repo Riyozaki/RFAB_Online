@@ -213,12 +213,14 @@ TEST_CASE("v3.0 Phase 5: End-to-end co-op session scenario across Phases 1-5 inv
     constexpr uint32_t kBossServerId = 500u;
 
     // Guest loaded cell 200ms earlier, then Host (Party Leader) arrives -> Sticky Host Cell Authority grants immediately!
+    // v3.2.10: the host no longer steals a live, in-range guest's actor on cell entry. The host still takes
+    // over once the guest unloads the actor or drops out of range (see the sticky-owner cases below).
     const auto stickyTakeover = CoopOwnership::EvaluateVoluntaryClaim(
         kGuestPlayerId, kHostPlayerId, /*lastChangedAtMs=*/1000ULL, /*nowMs=*/1200ULL,
         /*isPlayerAvatar=*/false, /*isPlayerSummon=*/false,
         /*currentOwnerValidAndInRange=*/true, /*currentOwnerDowned=*/false, /*challengerDowned=*/false,
         CoopOwnership::PolicyConfig{}, /*challengerIsCalmPartyLeader=*/true);
-    CHECK(stickyTakeover == CoopOwnership::ClaimDecision::kAccept);
+    CHECK(stickyTakeover == CoopOwnership::ClaimDecision::kRejectHoldWindowActive);
 
     const uint64_t hostGrantEpoch = 2ULL;
     CHECK(hostEpochTracker.AcceptGrant(kBossServerId, hostGrantEpoch));

@@ -19,5 +19,6 @@
 #include <Components/ObjectComponent.h>
 #include <Components/PlayerComponent.h>
 #include <Components/CombatComponent.h>
+#include <Components/PendingLocalRemovalComponent.h>
 
 #undef TP_INTERNAL_COMPONENTS_GUARD

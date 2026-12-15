@@ -1,4 +1,8 @@
 #include <Games/References.h>
+
+#include <chrono>
+#include <mutex>
+#include <unordered_map>
 #include <Games/Skyrim/EquipManager.h>
 #include <AI/AIProcess.h>
 #include <Misc/MiddleProcess.h>
@@ -6,6 +10,9 @@
 #include <CoopOwnership.h>
 #include <CoopDamagePipeline.h>
 #include <CoopWorldStabilizer.h>
+#include "RfabWeaponPreference.h" // v3.2.12 (C2)
+#include <algorithm>
+#include <CoopAnimationState.h>
 #include <Misc/GameVM.h>
 #include <DefaultObjectManager.h>
 #include <Forms/TESNPC.h>
@@ -752,7 +759,12 @@ bool Actor::ShouldWearBodyPiece() const noexcept
     if (!pDefaultOutfit)
         return false;
 
-    const uint32_t deterministicSeed = pBase->formID != 0 ? pBase->formID : formID;
+    // v3.2.11: seed the deterministic outfit roll from the STATIC template source, never from
+    // the per-machine dynamic 0xFF00xxxx clone - otherwise Host and Friend roll different weapons.
+    uint32_t seedBaseId = pBase->formID;
+    if (TESNPC* pSeedSource = GetLeveledTemplateBase(); pSeedSource && !pSeedSource->IsTemporary())
+        seedBaseId = pSeedSource->formID;
+    const uint32_t deterministicSeed = seedBaseId != 0 ? seedBaseId : formID;
     TiltedPhoques::Vector<TESObjectARMO*> resolvedArmors;
     for (auto* pItem : pDefaultOutfit->outfitItems)
     {
@@ -774,7 +786,77 @@ void Actor::SetOutfit(BGSOutfit* apOutfit, bool aIsSleepOutfit)
     s_pSetOutfit(this, apOutfit, aIsSleepOutfit);
 }
 
+// v3.2.8: mirror of CollectArmorFromOutfitForm for weapons. An outfit weapon was never resolved at all,
+// so every NPC re-dressed by the naked check (or after a wholesale inventory apply wiped its
+// ExtraContainerChanges) ended up wearing armour and holding nothing — and an actor with an empty right
+// hand produces no CombatAction, i.e. it chases forever. Leveled lists are resolved with the same
+// deterministic seed as armour so Host and Friend materialize the identical weapon.
+static void CollectWeaponFromOutfitForm(
+    TESForm* apForm,
+    uint32_t aDeterministicSeed,
+    int aDepth,
+    TiltedPhoques::Vector<TESForm*>& aOutWeapons) noexcept
+{
+    if (!apForm || aDepth > 8)
+        return;
+
+    if (apForm->formType == FormType::Weapon)
+    {
+        aOutWeapons.push_back(apForm);
+        return;
+    }
+
+    if (apForm->formType == FormType::LeveledItem)
+    {
+        auto* pLevItem = Cast<TESLevItem>(apForm);
+        const uint8_t flags = pLevItem ? pLevItem->TESLeveledList::unk10[1] : 0;      // offset 0x11 in TESLeveledList
+        const uint8_t entryCount = pLevItem ? pLevItem->TESLeveledList::unk10[2] : 0; // offset 0x12 in TESLeveledList
+        if (!pLevItem || !pLevItem->pLeveledListA || entryCount == 0)
+            return;
+
+        const bool useAll = (flags & 0x04u) != 0;
+        if (useAll)
+        {
+            // A weapon is worn one at a time: take the first entry only, unlike the armour set.
+            for (uint8_t i = 0; i < entryCount && aOutWeapons.empty(); ++i)
+            {
+                CollectWeaponFromOutfitForm(
+                    pLevItem->pLeveledListA[i].pForm,
+                    aDeterministicSeed + static_cast<uint32_t>(i) * 2654435761u,
+                    aDepth + 1,
+                    aOutWeapons);
+            }
+            return;
+        }
+
+        const uint32_t count = static_cast<uint32_t>(entryCount);
+        const uint32_t startIdx = aDeterministicSeed % count;
+        for (uint32_t offset = 0; offset < count; ++offset)
+        {
+            const uint32_t idx = (startIdx + offset) % count;
+            TESForm* pSubForm = pLevItem->pLeveledListA[idx].pForm;
+            if (!pSubForm)
+                continue;
+
+            const size_t before = aOutWeapons.size();
+            CollectWeaponFromOutfitForm(
+                pSubForm,
+                aDeterministicSeed ^ (idx * 2246822519u + 1u),
+                aDepth + 1,
+                aOutWeapons);
+            if (aOutWeapons.size() > before)
+                return;
+        }
+    }
+}
+
 void Actor::EquipOutfit(bool aIsSleepOutfit) noexcept
+{
+    EquipOutfitArmorOnly(aIsSleepOutfit);
+    EquipOutfitWeapon();
+}
+
+void Actor::EquipOutfitArmorOnly(bool aIsSleepOutfit) noexcept
 {
     auto* pBase = Cast<TESNPC>(baseForm);
     if (!pBase)
@@ -788,7 +870,12 @@ void Actor::EquipOutfit(bool aIsSleepOutfit) noexcept
     if (!pEquipManager)
         return;
 
-    const uint32_t deterministicSeed = pBase->formID != 0 ? pBase->formID : formID;
+    // v3.2.11: seed the deterministic outfit roll from the STATIC template source, never from
+    // the per-machine dynamic 0xFF00xxxx clone - otherwise Host and Friend roll different weapons.
+    uint32_t seedBaseId = pBase->formID;
+    if (TESNPC* pSeedSource = GetLeveledTemplateBase(); pSeedSource && !pSeedSource->IsTemporary())
+        seedBaseId = pSeedSource->formID;
+    const uint32_t deterministicSeed = seedBaseId != 0 ? seedBaseId : formID;
     TiltedPhoques::Vector<TESObjectARMO*> resolvedArmors;
     for (auto* pItem : pDefaultOutfit->outfitItems)
     {
@@ -813,6 +900,172 @@ void Actor::EquipOutfit(bool aIsSleepOutfit) noexcept
         spdlog::debug(__FUNCTION__ ": equipping {:X} on actor {:X} {}", pArmor->formID, formID, baseForm->GetName());
         pEquipManager->Equip(this, pArmor, nullptr, 1, nullptr, false, true, false, false);
     }
+
+}
+
+bool Actor::EquipOutfitWeapon() noexcept
+{
+    // The outfit weapon is only ever applied when the right hand is empty: RFAB grants boss weapons by
+    // script, and replacing those with the template item made bosses swing a "non-primary" weapon.
+    if (GetEquippedWeapon(1))
+        return false;
+
+    auto* pBase = Cast<TESNPC>(baseForm);
+    BGSOutfit* pDefaultOutfit = pBase ? pBase->outfits[0] : nullptr;
+    if (!pDefaultOutfit)
+        return false;
+
+    auto* pEquipManager = EquipManager::Get();
+    if (!pEquipManager)
+        return false;
+
+    // v3.2.11: seed the deterministic outfit roll from the STATIC template source, never from
+    // the per-machine dynamic 0xFF00xxxx clone - otherwise Host and Friend roll different weapons.
+    uint32_t seedBaseId = pBase->formID;
+    if (TESNPC* pSeedSource = GetLeveledTemplateBase(); pSeedSource && !pSeedSource->IsTemporary())
+        seedBaseId = pSeedSource->formID;
+    const uint32_t deterministicSeed = seedBaseId != 0 ? seedBaseId : formID;
+    TiltedPhoques::Vector<TESForm*> resolvedWeapons;
+    for (auto* pItem : pDefaultOutfit->outfitItems)
+    {
+        CollectWeaponFromOutfitForm(pItem, deterministicSeed, 0, resolvedWeapons);
+        if (!resolvedWeapons.empty())
+            break; // a weapon is worn one at a time
+    }
+    const char* weaponSrc = "outfit";
+    if (resolvedWeapons.empty())
+    {
+        // v3.2.12 (D1): the outfit may carry no weapon at all (RFAB bandit outfits log weapon=0
+        // forever) while the actor's rolled inventory does — walk it with the same deterministic
+        // seed so every machine picks the identical item (36CE0 fought bare-handed for the whole
+        // 07.12 session: no outfit weapon, no initial equip, restore always found nothing).
+        auto& modSystem = World::Get().GetModSystem();
+        const Inventory rolledInventory = GetActorInventory();
+        TiltedPhoques::Vector<TESForm*> inventoryWeapons;
+        for (const auto& entry : rolledInventory.Entries)
+        {
+            if (entry.Count <= 0 || entry.BaseId == GameId{})
+                continue;
+            const uint32_t itemId = modSystem.GetGameId(entry.BaseId);
+            if (itemId == 0)
+                continue;
+            TESForm* pCandidate = TESForm::GetById(itemId);
+            if (pCandidate && pCandidate->formType == FormType::Weapon)
+                inventoryWeapons.push_back(pCandidate);
+        }
+        if (!inventoryWeapons.empty())
+        {
+            std::sort(inventoryWeapons.begin(), inventoryWeapons.end(),
+                      [](TESForm* a, TESForm* b) { return a->formID < b->formID; });
+            resolvedWeapons.push_back(inventoryWeapons[deterministicSeed % inventoryWeapons.size()]);
+            weaponSrc = "inventory";
+        }
+    }
+    if (resolvedWeapons.empty())
+        weaponSrc = "none";
+
+    spdlog::info("[RFAB template] npc={:X} base={:X} seed={:X} weapon={:X} src={}",
+                 formID, pBase ? pBase->formID : 0u, deterministicSeed,
+                 (resolvedWeapons.empty() || !resolvedWeapons[0]) ? 0u : resolvedWeapons[0]->formID,
+                 weaponSrc);
+
+    if (resolvedWeapons.empty())
+        return false;
+
+    TESForm* pWeapon = resolvedWeapons[0];
+    ScopedInventoryOverride invGuard;
+    ScopedEquipOverride equipGuard;
+    RfabWeaponPreference::ScopedOutfitWeaponFlag outfitFlagGuard; // v3.2.12 (C2)
+    if (RealAddInventoryItem)
+        TiltedPhoques::ThisCall(RealAddInventoryItem, this, reinterpret_cast<TESBoundObject*>(pWeapon), nullptr, 1, nullptr);
+
+    pEquipManager->Equip(this, pWeapon, nullptr, 1, nullptr, false, true, false, false);
+    spdlog::info(__FUNCTION__ ": equipped outfit weapon {:X} on actor {:X} {}", pWeapon->formID, formID,
+                 baseForm->GetName());
+    return true;
+}
+
+bool Actor::ReassertEquippedWeapon(const char* apReason, bool aIsEngagedInCombat, bool aAllowDrawFlagRefresh) noexcept
+{
+    const bool hasRightWeapon = GetEquippedWeapon(1) != nullptr;
+    // v3.2.12 (C2): spawn-window preferred-weapon restore. A re-materialization's engine
+    // initial equip puts the template weapon back while the AI/script weapon we remembered is
+    // gone — the "boss aims with the mace instead of the crossbow" field case (S5). Conservative
+    // scope: only inside the 3 s spawn window and only when the remembered weapon differs.
+    if (formID != 0x14 && !IsDead())
+    {
+        if (const uint32_t preferred = RfabWeaponPreference::GetPreferred(formID);
+            preferred != 0 && RfabWeaponPreference::InSpawnWindow(formID,
+                static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          std::chrono::steady_clock::now().time_since_epoch())
+                                          .count())))
+        {
+            TESForm* pRight = GetEquippedWeapon(1);
+            const uint32_t currentRight = pRight ? pRight->formID : 0u;
+            if (currentRight != preferred)
+            {
+                if (TESForm* pPreferredForm = TESForm::GetById(preferred);
+                    pPreferredForm && pPreferredForm->formType == FormType::Weapon)
+                {
+                    ScopedInventoryOverride invGuard;
+                    ScopedEquipOverride equipGuard;
+                    if (RealAddInventoryItem)
+                        TiltedPhoques::ThisCall(RealAddInventoryItem, this,
+                                                reinterpret_cast<TESBoundObject*>(pPreferredForm), nullptr, 1, nullptr);
+                    if (EquipManager* pEquipMgr = EquipManager::Get())
+                        pEquipMgr->Equip(this, pPreferredForm, nullptr, 1, nullptr, false, true, false, false);
+                    spdlog::info("[RFAB EquipFix] preferred-restore actor {:X}: {:X} -> {:X} (spawn window)",
+                                 formID, currentRight, preferred);
+                    return true;
+                }
+            }
+        }
+    }
+    const bool drawn = actorState.IsWeaponDrawn();
+    const uint32_t meleeState = CoopAnimationState::GetMeleeAttackState(actorState.flags1);
+    if (!CoopWorldStabilizer::ShouldReassertNpcWeaponAfterGrant(
+            formID == 0x14, IsDead(), aIsEngagedInCombat, meleeState != 0u, hasRightWeapon, drawn, aAllowDrawFlagRefresh))
+        return false;
+
+    // Ownership re-grants arrive in waves (v3.2.7 note: 70 grants in one session, several mid-fight), so
+    // one refresh per actor per 5 s is enough to heal the state without becoming a second source of
+    // attack churn. The stamp is only consumed when the gate actually accepted the request.
+    static std::unordered_map<uint32_t, uint64_t> s_lastReassertMs;
+    const uint64_t nowMs = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    auto& lastMs = s_lastReassertMs[formID];
+    if (lastMs != 0 && nowMs - lastMs < 5000)
+        return false;
+    lastMs = nowMs;
+
+    if (!hasRightWeapon)
+    {
+        // v3.2.9: only the weapon half. Re-dressing the whole outfit from here fought the naked-check
+        // restore in InventoryService (which held the saved weapons with the hands swapped).
+        EquipOutfitWeapon();
+        TESForm* pAfter = GetEquippedWeapon(1);
+        spdlog::info("[RFAB EquipFix] {} actor {:X}: outfit weapon restored, right hand now {:X} (left {:X})",
+                     apReason, formID, pAfter ? pAfter->formID : 0u,
+                     GetEquippedWeapon(0) ? GetEquippedWeapon(0)->formID : 0u);
+        return pAfter != nullptr;
+    }
+
+    // The item is worn but the engine never armed the actor on this client: re-apply the same weapon.
+    // Both overrides keep it local — no EquipmentChangeEvent, no packet, no inventory growth.
+    auto* pEquipManager = EquipManager::Get();
+    if (!pEquipManager)
+        return false;
+
+    TESForm* pWeapon = GetEquippedWeapon(1);
+    {
+        ScopedInventoryOverride invGuard;
+        ScopedEquipOverride equipGuard;
+        pEquipManager->Equip(this, pWeapon, nullptr, 1, nullptr, false, true, false, false);
+    }
+    spdlog::info("[RFAB EquipFix] {} actor {:X}: re-asserted weapon {:X} (drawn={} melee={})", apReason, formID,
+                 pWeapon->formID, drawn, meleeState);
+    return true;
 }
 
 // Get owner of a summon or raised corpse
@@ -1047,10 +1300,10 @@ int32_t Actor::GetGoldAmount() const noexcept
     return TiltedPhoques::ThisCall(s_getGoldAmount, this);
 }
 
-void Actor::SetActorInventory(const Inventory& acInventory) noexcept
+void Actor::SetActorInventory(const Inventory& acInventory, bool aForce) noexcept
 {
     Inventory currentInventory = GetActorInventory();
-    if (currentInventory == acInventory)
+    if (!aForce && currentInventory == acInventory)
     {
         spdlog::debug("Skipping redundant SetActorInventory for actor {:X} (inventory already matches)", formID);
         return;
@@ -1550,6 +1803,48 @@ void TP_MAKE_THISCALL(HookForceState, Actor, const NiPoint3& acPosition, float a
 TP_THIS_FUNCTION(TSpawnActorInWorld, bool, Actor);
 static TSpawnActorInWorld* RealSpawnActorInWorld = nullptr;
 
+namespace
+{
+// References whose 3D the engine is building right now (TESObjectREFR::UpdateReference3D, SE ID 19315). The
+// engine runs that on its job threads, and for an actor it applies the outfit while it does: the outfit items go
+// into the container changes and are worn. A second thread that sweeps the same inventory in the middle of it
+// (TESObjectREFR::EnableImpl -> SkyrimSE.exe+0x28DBD0) meets entries that are half built, and its RemoveItem
+// cannot remove them. Reference counts, because the engine may enter the function again for the same reference.
+std::mutex s_3dInitializationMutex;
+std::unordered_map<uint32_t, uint32_t> s_3dInitializationCounts;
+
+struct Scoped3DInitializationMark
+{
+    explicit Scoped3DInitializationMark(uint32_t aFormId) noexcept
+        : m_formId(aFormId)
+    {
+        std::lock_guard<std::mutex> lock(s_3dInitializationMutex);
+        ++s_3dInitializationCounts[m_formId];
+    }
+
+    ~Scoped3DInitializationMark()
+    {
+        std::lock_guard<std::mutex> lock(s_3dInitializationMutex);
+        const auto it = s_3dInitializationCounts.find(m_formId);
+        if (it != s_3dInitializationCounts.end() && --it->second == 0)
+            s_3dInitializationCounts.erase(it);
+    }
+
+    Scoped3DInitializationMark(const Scoped3DInitializationMark&) = delete;
+    Scoped3DInitializationMark& operator=(const Scoped3DInitializationMark&) = delete;
+
+private:
+    uint32_t m_formId;
+};
+} // namespace
+
+bool Actor::Is3DInitializationInProgress(uint32_t aFormId) noexcept
+{
+    std::lock_guard<std::mutex> lock(s_3dInitializationMutex);
+    const auto it = s_3dInitializationCounts.find(aFormId);
+    return it != s_3dInitializationCounts.end() && it->second != 0;
+}
+
 // TODO: this isn't SpawnActorInWorld, this is TESObjectREFR::UpdateReference3D()
 bool TP_MAKE_THISCALL(HookSpawnActorInWorld, Actor)
 {
@@ -1575,6 +1870,8 @@ bool TP_MAKE_THISCALL(HookSpawnActorInWorld, Actor)
             if (TESNPC* pAuthNpc = Cast<TESNPC>(TESForm::GetById(authBaseId));
                 pAuthNpc && !pAuthNpc->IsTemporary())
             {
+                spdlog::info("[RFAB template] pin ref={:X} base={:X} (pre-3D authoritative)",
+                    apThis->formID, pAuthNpc->formID);
                 apThis->SetBaseForm(pAuthNpc);
             }
         }
@@ -1585,6 +1882,16 @@ bool TP_MAKE_THISCALL(HookSpawnActorInWorld, Actor)
     {
         spdlog::info("Spawn Actor: {:X}, and NPC {}", apThis->formID, pNpc->fullName.value);
     }
+
+    // v3.2.12 (C2): stamp the materialization instant — spawn-window rules for the
+    // preferred-weapon memory hang off this.
+    RfabWeaponPreference::NoteSpawn(
+        apThis->formID,
+        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now().time_since_epoch())
+                                  .count()));
+
+    const Scoped3DInitializationMark cInitializationMark(apThis->formID);
 
     return TiltedPhoques::ThisCall(RealSpawnActorInWorld, apThis);
 }

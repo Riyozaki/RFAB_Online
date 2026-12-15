@@ -61,7 +61,15 @@ struct ActorExtension
     void SetDownedPlayer(bool aSet) noexcept;
     void SetPlayerSummonFlag(bool aSet) noexcept;
     void SetCombatTargetLock(bool aSet) noexcept;
-    void SetNakedDeadline() noexcept { nakedDeadline = std::chrono::steady_clock::now(); }
+    void SetNakedDeadline() noexcept
+    {
+        nakedDeadline = std::chrono::steady_clock::now();
+        // v3.2.12 (F2): every (re)materialization re-arms the one-shot seeded outfit parity pass.
+        redressDeadline = nakedDeadline;
+        redressed = false;
+    }
+    std::chrono::steady_clock::time_point redressDeadline{};
+    bool redressed = false;
 
     static void SetLatestAnimation(uint32_t aActorFormId, const ActionEvent& acAction) noexcept
     {

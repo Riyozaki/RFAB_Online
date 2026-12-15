@@ -115,6 +115,9 @@ struct CharacterService
     void NotifyInSessionRollbackApplied() noexcept;
     void PreSavePurgeDynamicActors() noexcept;
     void SchedulePostSaveRemoteRestore() noexcept;
+    // v3.2.6 ownership grace window (defined in CharacterOwnershipRemovalSubservice.cpp)
+    [[nodiscard]] bool TryHandleLocalActorRemoval(entt::entity aEntity, uint32_t aFormId) noexcept;
+    void SweepLocalRemovalGrace() noexcept;
     [[nodiscard]] bool IsSavePurgeActive() const noexcept { return m_savePurgeActive; }
     void RestorePurgedRemoteActorsAfterSave() noexcept;
     void PurgeAllDynamicActorsForWorldLoad() noexcept;

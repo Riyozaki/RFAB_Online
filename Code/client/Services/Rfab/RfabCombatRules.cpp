@@ -82,78 +82,107 @@ void RfabCombatRules::BuildCombatSnapshot(
     }
 
     const auto& downedSvc = aWorld.GetDownedStateService();
-    auto tryAppendStandingPlayer = [&](Actor* apPlayerActor, bool aIsDowned)
+    const auto classifyActor = [](Actor* apActor, uint32_t aFormId) noexcept
+    {
+        if (!apActor)
+            return RfabCombatPolicy::ActorKind::OrdinaryNpc;
+
+        const auto* pExt = apActor->GetExtension();
+        const Actor* pCommander = apActor->GetCommandingActor();
+        const bool commandedByPlayer =
+            pCommander &&
+            (pCommander->formID == 0x14 || (pCommander->GetExtension() && pCommander->GetExtension()->IsPlayer()));
+        const bool isPlayerSummon =
+            apActor->IsPlayerSummon() || (pExt && pExt->IsPlayerSummonFlag());
+        return RfabCombatPolicy::ClassifyActor(
+            aFormId == 0x14,
+            pExt && pExt->IsPlayer(),
+            isPlayerSummon,
+            commandedByPlayer);
+    };
+
+    const auto tryAppendStandingPlayer = [&](Actor* apPlayerActor, bool aIsDowned)
     {
         if (!apPlayerActor || aIsDowned || apPlayerActor->VirtIsDead(false))
             return;
         if (auto* pExt = apPlayerActor->GetExtension(); pExt && pExt->IsDownedPlayer())
             return;
 
-        RfabStandingPlayerSnapshotEntry entry{};
+        RfabStandingTargetSnapshotEntry entry{};
         entry.FormId = apPlayerActor->formID;
         entry.HandleBits = apPlayerActor->GetHandle().handle.iBits;
         entry.WorldSpaceId = apPlayerActor->GetWorldSpace() ? apPlayerActor->GetWorldSpace()->formID : 0u;
         entry.CellId = apPlayerActor->parentCell ? apPlayerActor->parentCell->formID : 0u;
         entry.Position = apPlayerActor->position;
+        entry.Kind = RfabCombatPolicy::ActorKind::HumanPlayer;
         aOutSnapshot.StandingPlayers.push_back(entry);
     };
 
+    // PlayerComponent is an identity hint, not proof that the actor is human: the server also
+    // sends a summon owner's PlayerId. Validate the actual actor role before indexing it as a peer.
     auto playerView = aWorld.view<FormIdComponent, PlayerComponent>();
     bool includedLocalPlayer = false;
     for (auto entity : playerView)
     {
         const uint32_t fid = playerView.get<FormIdComponent>(entity).Id;
-        const uint32_t pid = playerView.get<PlayerComponent>(entity).Id;
-        if (fid != 0)
-        {
-            aOutSnapshot.FormIdToPlayerId[fid] = pid;
-            Actor* pPlayerActor = Cast<Actor>(TESForm::GetById(fid));
-            const bool isLocal = (fid == 0x14);
-            if (isLocal)
-                includedLocalPlayer = true;
+        if (fid == 0)
+            continue;
 
-            const bool isDowned = isLocal
-                ? downedSvc.IsLocalPlayerDowned()
-                : downedSvc.IsRemotePlayerDowned(pid);
-            tryAppendStandingPlayer(pPlayerActor, isDowned);
-        }
+        Actor* pPlayerActor = Cast<Actor>(TESForm::GetById(fid));
+        if (!pPlayerActor)
+            continue;
+
+        const auto actorKind = classifyActor(pPlayerActor, fid);
+        aOutSnapshot.FormIdToActorKind[fid] = actorKind;
+        if (actorKind != RfabCombatPolicy::ActorKind::HumanPlayer)
+            continue;
+
+        const uint32_t pid = playerView.get<PlayerComponent>(entity).Id;
+        aOutSnapshot.FormIdToPlayerId[fid] = pid;
+        const bool isLocal = (fid == 0x14);
+        if (isLocal)
+            includedLocalPlayer = true;
+
+        const bool isDowned = isLocal
+            ? downedSvc.IsLocalPlayerDowned()
+            : downedSvc.IsRemotePlayerDowned(pid);
+        tryAppendStandingPlayer(pPlayerActor, isDowned);
     }
 
     if (!includedLocalPlayer)
     {
         if (PlayerCharacter* pLocal = PlayerCharacter::Get())
+        {
+            aOutSnapshot.FormIdToActorKind[pLocal->formID] = RfabCombatPolicy::ActorKind::HumanPlayer;
             tryAppendStandingPlayer(pLocal, downedSvc.IsLocalPlayerDowned());
+        }
     }
 
-    auto actorView = aWorld.view<FormIdComponent>(entt::exclude<ObjectComponent, PlayerComponent>);
+    // Scan all actors, including any that still carry a stale PlayerComponent. Summons are recorded
+    // in their own list; ordinary NPCs never enter either the human-peer map or target list.
+    auto actorView = aWorld.view<FormIdComponent>(entt::exclude<ObjectComponent>);
     for (auto entity : actorView)
     {
         const uint32_t fid = actorView.get<FormIdComponent>(entity).Id;
         if (fid == 0 || fid == 0x14)
             continue;
 
-        Actor* pSummon = Cast<Actor>(TESForm::GetById(fid));
-        if (!pSummon || pSummon->VirtIsDead(false))
+        Actor* pActor = Cast<Actor>(TESForm::GetById(fid));
+        if (!pActor)
             continue;
 
-        const auto* pExt = pSummon->GetExtension();
-        if (pExt && pExt->IsPlayer())
+        const auto actorKind = classifyActor(pActor, fid);
+        aOutSnapshot.FormIdToActorKind[fid] = actorKind;
+        if (actorKind != RfabCombatPolicy::ActorKind::PlayerSummon || pActor->VirtIsDead(false))
             continue;
 
-        const Actor* pCommander = pSummon->GetCommandingActor();
-        const bool isPlayerSummon =
-            pSummon->IsPlayerSummon() ||
-            (pExt && pExt->IsPlayerSummonFlag()) ||
-            (pCommander && (pCommander->formID == 0x14 || (pCommander->GetExtension() && pCommander->GetExtension()->IsPlayer())));
-        if (!isPlayerSummon)
-            continue;
-
-        RfabStandingPlayerSnapshotEntry entry{};
-        entry.FormId = pSummon->formID;
-        entry.HandleBits = pSummon->GetHandle().handle.iBits;
-        entry.WorldSpaceId = pSummon->GetWorldSpace() ? pSummon->GetWorldSpace()->formID : 0u;
-        entry.CellId = pSummon->parentCell ? pSummon->parentCell->formID : 0u;
-        entry.Position = pSummon->position;
+        RfabStandingTargetSnapshotEntry entry{};
+        entry.FormId = pActor->formID;
+        entry.HandleBits = pActor->GetHandle().handle.iBits;
+        entry.WorldSpaceId = pActor->GetWorldSpace() ? pActor->GetWorldSpace()->formID : 0u;
+        entry.CellId = pActor->parentCell ? pActor->parentCell->formID : 0u;
+        entry.Position = pActor->position;
+        entry.Kind = RfabCombatPolicy::ActorKind::PlayerSummon;
         aOutSnapshot.StandingSummons.push_back(entry);
     }
 }
@@ -170,12 +199,11 @@ GamePtr<Actor> RfabCombatRules::SelectBestStandingTarget(
     const float maxUnits = RfabCompat::MetersToSkyrimUnits(120.0f);
     const float maxUnitsSq = maxUnits * maxUnits;
 
-    uint32_t bestHandleBits = 0;
-    uint32_t bestFormId = 0;
+    RfabCombatPolicy::TargetChoice best{};
+    GamePtr<Actor> spBestTarget{};
 
-    auto pickNearestFrom = [&](const std::vector<RfabStandingPlayerSnapshotEntry>& aList) noexcept
+    const auto pickNearestFrom = [&](const std::vector<RfabStandingTargetSnapshotEntry>& aList) noexcept
     {
-        float bestDistSq = maxUnitsSq;
         for (const auto& candidate : aList)
         {
             if (attackerWorldId != 0)
@@ -192,31 +220,38 @@ GamePtr<Actor> RfabCombatRules::SelectBestStandingTarget(
             const float dy = candidate.Position.y - apAttacker->position.y;
             const float dz = candidate.Position.z - apAttacker->position.z;
             const float distSq = dx * dx + dy * dy + dz * dz;
-            if (distSq < bestDistSq)
+
+            GamePtr<Actor> spCandidate = candidate.HandleBits ? Actor::LookupByHandle(candidate.HandleBits) : nullptr;
+            if (!spCandidate && candidate.FormId == 0x14)
+                spCandidate = PlayerCharacter::Get();
+            if (!spCandidate || spCandidate->formID != candidate.FormId || spCandidate.Get() == apAttacker)
+                continue;
+
+            const bool isStanding =
+                !spCandidate->VirtIsDead(false) &&
+                !spCandidate->actorState.IsBleedingOut() &&
+                !(spCandidate->GetExtension() && spCandidate->GetExtension()->IsDownedPlayer());
+            const bool isHostileToTarget = apAttacker->IsHostileToActor(spCandidate.Get());
+            if (RfabCombatPolicy::ConsiderStandingTarget(
+                    best,
+                    candidate.Kind,
+                    candidate.FormId,
+                    candidate.HandleBits,
+                    distSq,
+                    isStanding,
+                    isHostileToTarget,
+                    maxUnitsSq))
             {
-                bestDistSq = distSq;
-                bestHandleBits = candidate.HandleBits;
-                bestFormId = candidate.FormId;
+                spBestTarget = spCandidate;
             }
         }
     };
 
+    // Compare both classes in one range so a nearby summon can beat a much farther human peer,
+    // while the exact-target hostility check prevents replacement onto an actor the NPC will not attack.
     pickNearestFrom(acSnapshot.StandingPlayers);
-    if (bestHandleBits == 0 && bestFormId == 0)
-        pickNearestFrom(acSnapshot.StandingSummons);
-
-    GamePtr<Actor> spReplacement = bestHandleBits ? Actor::LookupByHandle(bestHandleBits) : nullptr;
-    if (!spReplacement && bestFormId == 0x14)
-        spReplacement = PlayerCharacter::Get();
-
-    if (!spReplacement || spReplacement.Get() == apAttacker || spReplacement->VirtIsDead(false))
-        return nullptr;
-    if (spReplacement->actorState.IsBleedingOut())
-        return nullptr;
-    if (auto* pExt = spReplacement->GetExtension(); pExt && pExt->IsDownedPlayer())
-        return nullptr;
-
-    return spReplacement;
+    pickNearestFrom(acSnapshot.StandingSummons);
+    return spBestTarget;
 }
 
 RfabCompat::CoopAllyActionPolicy RfabCombatRules::EvaluateSnapshotAction(
@@ -242,6 +277,10 @@ RfabCompat::CoopAllyActionPolicy RfabCombatRules::EvaluateSnapshotAction(
     {
         if (aFormId == 0)
             return std::nullopt;
+        const auto kindIt = acSnapshot.FormIdToActorKind.find(aFormId);
+        if (kindIt == acSnapshot.FormIdToActorKind.end() || kindIt->second != RfabCombatPolicy::ActorKind::HumanPlayer)
+            return std::nullopt;
+
         const auto it = acSnapshot.FormIdToPlayerId.find(aFormId);
         if (it != acSnapshot.FormIdToPlayerId.end())
             return it->second;
@@ -322,8 +361,36 @@ void RfabCombatRules::CollectPartyPeerActorFormIds(
     {
         if (formId == 0 || formId == 0x14)
             continue;
-        if (acSnapshot.PartyMemberIds.contains(playerId))
-            aOutFormIds.push_back(formId);
+
+        const auto kindIt = acSnapshot.FormIdToActorKind.find(formId);
+        if (kindIt == acSnapshot.FormIdToActorKind.end())
+            continue;
+        if (!RfabCombatPolicy::IsHumanPartyPeer(
+                kindIt->second,
+                true,
+                playerId,
+                acSnapshot.PartyMemberIds.contains(playerId)))
+        {
+            continue;
+        }
+        aOutFormIds.push_back(formId);
+    }
+}
+
+void RfabCombatRules::CollectPartyAggroTargetActorFormIds(
+    const RfabCombatSnapshot& acSnapshot,
+    TiltedPhoques::Vector<uint32_t>& aOutFormIds) noexcept
+{
+    CollectPartyPeerActorFormIds(acSnapshot, aOutFormIds);
+    if (!acSnapshot.Connected || !acSnapshot.InParty)
+        return;
+
+    // Human peer ids remain distinct from summons in the combat policy; the proximity scanner deliberately
+    // includes both kinds so remote player summons do not remain invisible to locally-owned hostile AI.
+    for (const auto& summon : acSnapshot.StandingSummons)
+    {
+        if (summon.FormId != 0 && summon.FormId != 0x14)
+            aOutFormIds.push_back(summon.FormId);
     }
 }
 

@@ -172,6 +172,7 @@ bool TP_MAKE_THISCALL(HookLoadEntry, BGSSaveLoadManager, void* apFileEntry, uint
     if (!coord.HandleEngineLoadAttempt(saveName))
         return false;
 
+    spdlog::info("[RFAB Reload] load-entry authorized '{}'", saveName);
     return TiltedPhoques::ThisCall(RealLoadEntry, apThis, apFileEntry, aArg2, aArg3, aArg4, aArg5);
 }
 
@@ -183,8 +184,11 @@ bool TP_MAKE_THISCALL(HookLoadCallSite, BGSSaveLoadManager, uint64_t* apUnk0, ui
     // Detach live network actors & close transport BEFORE kMessage_PreLoadGame and BGSSaveLoadGame::LoadGame
     // without queueing BSTaskPool Disable/Delete tasks (preventing +0x6EDFC2 ~MovementControllerNPC CTD!).
     // Never return a synthetic `false` here: 0x0058AE30 treats `false` from +0x26C as `sSaveGameCorrupt`.
+    spdlog::info("[RFAB Reload] load-callsite enter");
     coord.PrepareEngineForWorldLoad(saveName);
+    spdlog::info("[RFAB Reload] prepare complete - entering engine LoadGame");
     const bool ok = TiltedPhoques::ThisCall(RealLoadCallSite, apThis, apUnk0, aUnk1, aUnk2, apUnk3);
+    spdlog::info("[RFAB Reload] engine LoadGame returned ok={}", ok);
     coord.NotifyEngineLoadCompleted(saveName, ok);
     return ok;
 }
@@ -578,7 +582,10 @@ bool BGSSaveLoadManager::ExecuteDirectLoadFromProcessEvents(const char* acpFileN
         return false;
     }
 
-    return TiltedPhoques::ThisCall(RealLoadImpl, this, cleanStem.c_str(), -1, 0u, aCheckForMods);
+    spdlog::info("[RFAB Reload] direct-load enter slot='{}'", cleanStem);
+    const bool loadOk = TiltedPhoques::ThisCall(RealLoadImpl, this, cleanStem.c_str(), -1, 0u, aCheckForMods);
+    spdlog::info("[RFAB Reload] direct-load exit ok={}", loadOk);
+    return loadOk;
 }
 
 bool BGSSaveLoadManager::SaveNamed(const char* acpFileName) noexcept

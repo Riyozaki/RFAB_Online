@@ -2757,6 +2757,62 @@ struct CoopAggroDecisionInput
     return (acIn.DistToAttacker + kMeleeAggroPullMarginUnits) < acIn.DistToCurrentTarget;
 }
 
+/** v3.2.6 anti-churn gate for CombatService::EngageCoopCombatTarget (the single choke point every
+ *  Engage path goes through: OnHitEvent "hit", proximity/downed scan retargets). The 04:23 session
+ *  log recorded 296 raw Engage calls (HitEvent storms up to 100+/s) and engine-target flips every
+ *  1-3 s between two live players; every re-issued SetCombatTargetEx/StartCombat resets the native
+ *  attack windup, which is why bandits "ran at the player but never swung". Pure values in/out so
+ *  the unit tests pin the cadence rules without a running game:
+ *    1) SameTargetInCombat  -> lock refresh only (idempotent; no engine calls, no log);
+ *    2) <750 ms since the last full Engage for this NPC -> lock refresh only (storm breaker);
+ *    3) within 5 s of our previous target change, moving to a DIFFERENT live standing actor is
+ *       blocked (A<->B alternation dies; dead/downed/lost current targets bypass via
+ *       EngineTargetAliveStanding=false, so emergency retargets still land immediately). */
+struct EngageGateInput
+{
+    bool SameTargetInCombat{false};
+    bool EngineTargetAliveStanding{false};
+    uint64_t NowMs{0};
+    uint64_t LastEngageMs{0}; // 0 = never fully engaged by us
+    uint32_t LastEngageTarget{0};
+    uint32_t RequestedTarget{0};
+};
+
+struct EngageGateDecision
+{
+    bool AllowEngineCalls{false};
+    bool RefreshLockOnly{false};
+    bool BlockedFlip{false};
+};
+
+[[nodiscard]] inline EngageGateDecision EvaluateCoopEngageGate(const EngageGateInput& aIn) noexcept
+{
+    constexpr uint64_t kEngageDebounceMs = 750;
+    constexpr uint64_t kFlipWindowMs = 5000;
+
+    EngageGateDecision decision{};
+    if (aIn.SameTargetInCombat)
+    {
+        decision.RefreshLockOnly = true;
+        return decision;
+    }
+    const bool hasStamp = aIn.LastEngageMs != 0 && aIn.NowMs >= aIn.LastEngageMs;
+    const uint64_t ageMs = hasStamp ? (aIn.NowMs - aIn.LastEngageMs) : 0;
+    if (hasStamp && ageMs < kEngageDebounceMs)
+    {
+        decision.RefreshLockOnly = true;
+        return decision;
+    }
+    if (aIn.EngineTargetAliveStanding && hasStamp && ageMs < kFlipWindowMs &&
+        aIn.LastEngageTarget != aIn.RequestedTarget)
+    {
+        decision.BlockedFlip = true;
+        return decision;
+    }
+    decision.AllowEngineCalls = true;
+    return decision;
+}
+
 /**
  * Validates projectile launch parameters before passing to SkyrimSE.exe Havok Projectile::Launch.
  */

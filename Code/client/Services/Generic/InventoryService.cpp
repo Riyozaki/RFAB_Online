@@ -16,6 +16,7 @@
 
 #include <World.h>
 #include <Games/Skyrim/Interface/UI.h>
+#include <CoopWorldStabilizer.h>
 #include <PlayerCharacter.h>
 #include <Forms/TESObjectCELL.h>
 #include <Actor.h>
@@ -233,6 +234,17 @@ void InventoryService::OnEquipmentChangeEvent(const EquipmentChangeEvent& acEven
         return;
     }
 
+    // v3.2.12 (C1): only the ECS owner may broadcast equipment changes. IsRemote() alone is not
+    // enough — during materialization a peer's extension is not remote yet, and its engine
+    // initial-equip used to leak into the server's equipment cache as a stale snapshot (the
+    // boss mace/crossbow replay seen on the friend's client at 07:38:06).
+    if (acEvent.ActorId != 0x14 && !m_world.all_of<LocalComponent>(actorEntity))
+    {
+        spdlog::debug(__FUNCTION__ ": skip equipment change for non-owner actorId {:X} (no LocalComponent)",
+                      acEvent.ActorId);
+        return;
+    }
+
     std::optional<uint32_t> serverIdRes = Utils::GetServerId(actorEntity);
     if (!serverIdRes.has_value())
     {
@@ -261,14 +273,26 @@ void InventoryService::OnEquipmentChangeEvent(const EquipmentChangeEvent& acEven
 
     m_transport.Send(request);
 
+    // v3.2.12 (G1): tag spell/shout/ammo so the count=0 favourites spam from a player client
+    // (12FCD/2DD29/45F9D bursts in the 07.12 log) is classifiable at a glance.
     spdlog::info(
-        __FUNCTION__ ": sending equipment change, actorId: {:X}, serverId {:X}, isLeader: {}, item: {:X}, count: {}, name: {}",
-        acEvent.ActorId, request.ServerId, isLeader, acEvent.ItemId, acEvent.Count, pActorBaseName);
+        __FUNCTION__ ": sending equipment change, actorId: {:X}, serverId {:X}, isLeader: {}, item: {:X}, count: {}, spell: {}, shout: {}, ammo: {}, name: {}",
+        acEvent.ActorId, request.ServerId, isLeader, acEvent.ItemId, acEvent.Count, acEvent.IsSpell,
+        acEvent.IsShout, acEvent.IsAmmo, pActorBaseName);
 }
 
 void InventoryService::OnNotifyInventoryChanges(const NotifyInventoryChanges& acMessage) noexcept
 {
-    m_world.GetCharacterService().SyncRemoteCachedInventory(acMessage.ServerId, acMessage.Item, acMessage.Drop);
+    // Loot/transfer broadcasts hit this handler on EVERY client at the same instant (both players
+    // died mid-loot on 12-06 02:40 with this path as the last live code, leaving no Crash.log/WER/
+    // EventViewer record). A C++ exception escaping this noexcept handler would std::terminate
+    // silently - catch, log and skip instead: one desynced item beats a dead session.
+    try
+    {
+        spdlog::info("[RFAB Inv] notify-changes serverId={:X} item={:X} count={} drop={}",
+                     acMessage.ServerId, acMessage.Item.BaseId.LogFormat(), acMessage.Item.Count,
+                     acMessage.Drop);
+        m_world.GetCharacterService().SyncRemoteCachedInventory(acMessage.ServerId, acMessage.Item, acMessage.Drop);
 
     if (acMessage.Drop)
     {
@@ -293,10 +317,22 @@ void InventoryService::OnNotifyInventoryChanges(const NotifyInventoryChanges& ac
 
         pObject->AddOrRemoveItem(acMessage.Item);
     }
+    }
+    catch (const std::exception& e)
+    {
+        spdlog::critical("[RFAB Inv] notify-changes THREW: {} (serverId={:X})", e.what(),
+                         acMessage.ServerId);
+    }
+    catch (...)
+    {
+        spdlog::critical("[RFAB Inv] notify-changes THREW unknown (serverId={:X})", acMessage.ServerId);
+    }
 }
 
 void InventoryService::OnNotifyEquipmentChanges(const NotifyEquipmentChanges& acMessage) noexcept
 {
+    spdlog::info("[RFAB EquipSync] notify-equip serverId={:X} count={} unequip={}", acMessage.ServerId,
+                 acMessage.Count, acMessage.Unequip);
     m_world.GetCharacterService().SyncRemoteCachedEquipment(acMessage);
 
     Actor* pActor = Utils::GetByServerId<Actor>(acMessage.ServerId);
@@ -317,9 +353,22 @@ void InventoryService::OnNotifyEquipmentChanges(const NotifyEquipmentChanges& ac
     uint32_t equipSlotId = modSystem.GetGameId(acMessage.EquipSlotId);
     TESForm* pEquipSlot = TESForm::GetById(equipSlotId);
 
+    // v3.2.10 — resolved hand slot. Previously slotId was 1 only on an exact rightEquipSlot match and 0
+    // (the LEFT hand) otherwise, so any peer weapon whose slot id came through as null/other landed in the
+    // off hand: the puppet held the axe in the wrong hand and never swung with it.
     uint32_t slotId = 0;
     if (pEquipSlot == DefaultObjectManager::Get().rightEquipSlot)
+    {
         slotId = 1;
+    }
+    else if (pEquipSlot == nullptr || pEquipSlot != DefaultObjectManager::Get().leftEquipSlot)
+    {
+        // No usable slot information: fall back to handedness by weapon animation type, exactly like the
+        // naked-check path in 3.2.9 (kOneHandSword and above are right-hand weapons).
+        const auto* pWeapon = Cast<TESObjectWEAP>(pItem);
+        if (pWeapon != nullptr && pWeapon->GetAnimationType() >= TESObjectWEAP::kOneHandSword)
+            slotId = 1;
+    }
 
     auto* pEquipManager = EquipManager::Get();
     ScopedEquipOverride equipGuard;
@@ -365,6 +414,12 @@ void InventoryService::OnNotifyEquipmentChanges(const NotifyEquipmentChanges& ac
         }
     }
 
+    // v3.2.10: weapons are logged too. Their absence from the old armour-only line is why "the axe never
+    // reached the peer" could not be confirmed or denied from a log.
+    if (pActor->formID != 0x14 && pItem->formType == FormType::Weapon)
+        spdlog::info("[RFAB EquipSync] applying peer {} of weapon {:X} on actor {:X} (server id {:X}, count {}, hand {})",
+                     acMessage.Unequip ? "unequip" : "equip", pItem->formID, pActor->formID, acMessage.ServerId,
+                     acMessage.Count, slotId);
     if (pActor->formID != 0x14 && pItem->formType == FormType::Armor)
         spdlog::info("[RFAB EquipSync] applying peer {} of armour {:X} on actor {:X} (server id {:X}, count {})",
                      acMessage.Unequip ? "unequip" : "equip",
@@ -414,14 +469,31 @@ void InventoryService::OnNotifyEquipmentChanges(const NotifyEquipmentChanges& ac
 void InventoryService::OnNotifyDrawWeapon(const NotifyDrawWeapon& acMessage) noexcept
 {
     m_world.GetCharacterService().SyncRemoteCachedWeaponDraw(acMessage.Id, acMessage.IsWeaponDrawn);
+    spdlog::info("[RFAB DrawSync] remote id {:X} weaponDrawn {} -> apply", acMessage.Id, acMessage.IsWeaponDrawn);
 
     if (Actor* pActor = Utils::GetByServerId<Actor>(acMessage.Id))
     {
         if (!pActor->GetNiNode() || pActor->IsStillLoading() || pActor->IsDeleted())
             return;
 
+        // A peer clone that is bleeding out / downed is mid-transition on the animation graph (the downed
+        // posture broadcast owns it: bleedoutStart was just sent for this actor). Pushing another graph op
+        // for the weapon-drawn bit deadlocked the host right at party wipe (freezes on 12-05 and 12-06:
+        // the log ends right after this apply while the process stays alive). The drawn state is meaningless
+        // while lying on the ground - skip it; the next draw-state change after revival resyncs it.
+        if (pActor->actorState.IsBleedingOut() ||
+            m_world.GetDownedStateService().IsActorDowned(pActor->formID))
+        {
+            spdlog::info("[RFAB DrawSync] remote id {:X} skipped (bleeding/downed)", acMessage.Id);
+            return;
+        }
+
         if (const auto* pExt = pActor->GetExtension(); pExt && pExt->IsRemote() && !pActor->IsDead())
+        {
             pActor->SetWeaponDrawnEx(acMessage.IsWeaponDrawn);
+            spdlog::info("[RFAB DrawSync] remote id {:X} applied drawn={}", acMessage.Id,
+                         acMessage.IsWeaponDrawn);
+        }
     }
 }
 
@@ -459,6 +531,7 @@ void InventoryService::RunWeaponStateUpdates() noexcept
             request.Id = localComponent.Id;
             request.IsWeaponDrawn = isWeaponDrawn;
 
+            spdlog::info("[RFAB DrawSync] local actor {:X} weaponDrawn {} -> sync", pActor->formID, isWeaponDrawn);
             m_transport.Send(request);
         }
     }
@@ -492,6 +565,25 @@ void InventoryService::RunNakedNPCBugChecks() noexcept
         auto* pActorExt = pActor->GetExtension();
         if (!pActorExt || pActorExt->IsPlayer())
             continue;
+
+        // v3.2.12 (F2): one seeded outfit-parity pass per (re)materialization. Equipping the
+        // deterministic selection evicts same-slot engine variants naturally, so both machines
+        // converge on the identical levelled outfit (the 50533 field case: totally different
+        // armour sets on the two clients). Deliberately stripped NPCs (no body piece worn) are
+        // left to the existing naked check; in-combat/dead/no-3D actors retry on a later tick.
+        if (!pActorExt->redressed && pActorExt->redressDeadline != cNoDeadline)
+        {
+            if (!pActor->IsDead() && !pActor->IsInCombat() && pActor->GetNiNode())
+            {
+                pActorExt->redressed = true;
+                if (pActor->ShouldWearBodyPiece() && pActor->IsWearingBodyPiece())
+                {
+                    pActor->EquipOutfitArmorOnly();
+                    spdlog::info("[RFAB template] seeded redress actor {:X} base {:X}",
+                                 pActor->formID, pActor->baseForm ? pActor->baseForm->formID : 0u);
+                }
+            }
+        }
 
         if (pActorExt->nakedDeadline == cNoDeadline)
             continue;
@@ -561,24 +653,49 @@ void InventoryService::RunNakedNPCBugChecks() noexcept
         TESNPC* pBase = Cast<TESNPC>(pActor->baseForm);
         if (!pActor->IsWearingBodyPiece() && pBase && pBase->outfits[0] != nullptr)
         {
-            spdlog::debug(__FUNCTION__ ": actorId {:X} naked check fires {}", pActor->formID, pBaseName);
-            TESObjectWEAP* const pSavedRightWeap = Cast<TESObjectWEAP>(pActor->GetEquippedWeapon(0));
-            TESObjectWEAP* const pSavedLeftWeap = Cast<TESObjectWEAP>(pActor->GetEquippedWeapon(1));
+            spdlog::info(__FUNCTION__ ": actorId {:X} naked check fires {}", pActor->formID, pBaseName);
+            // v3.2.9: slot 0 is the LEFT hand and slot 1 is the RIGHT hand (Actor::GetEquippedWeapon,
+            // Actor.cpp:651). v3.2.8 and earlier read them the other way round here, so a sword+shield
+            // bandit was restored with the shield in the right hand and a two-hander landed in the left
+            // slot — exactly the "melee and sword+shield never fight, mages are fine" field report.
+            TESObjectWEAP* const pSavedLeftWeap = Cast<TESObjectWEAP>(pActor->GetEquippedWeapon(0));
+            TESObjectWEAP* const pSavedRightWeap = Cast<TESObjectWEAP>(pActor->GetEquippedWeapon(1));
             ScopedEquipOverride equipGuard;
             ScopedInventoryOverride invGuard;
-            pActor->EquipOutfit();
+            // Armour only: the weapon half is restored explicitly right below, so EquipOutfit must not
+            // drop the outfit template weapon in first.
+            pActor->EquipOutfitArmorOnly();
             if (EquipManager* pEquipMgr = EquipManager::Get())
             {
                 const auto& dom = DefaultObjectManager::Get();
-                if (pSavedRightWeap && pActor->GetEquippedWeapon(0) != pSavedRightWeap)
+                struct SavedWeapon
                 {
-                    TESForm* const pRightSlot = pSavedRightWeap->UsesSingleHandEquipSlot(dom) ? dom.rightEquipSlot : nullptr;
-                    pEquipMgr->Equip(pActor, pSavedRightWeap, nullptr, 1, pRightSlot, false, true, false, false);
-                }
-                if (pSavedLeftWeap && pActor->GetEquippedWeapon(1) != pSavedLeftWeap)
+                    TESObjectWEAP* pWeapon;
+                    uint32_t SavedSlot;   // 0 = left, 1 = right
+                };
+                const SavedWeapon savedWeapons[] = {{pSavedLeftWeap, 0u}, {pSavedRightWeap, 1u}};
+                for (const SavedWeapon& saved : savedWeapons)
                 {
-                    TESForm* const pLeftSlot = pSavedLeftWeap->UsesSingleHandEquipSlot(dom) ? dom.leftEquipSlot : nullptr;
-                    pEquipMgr->Equip(pActor, pSavedLeftWeap, nullptr, 1, pLeftSlot, false, true, false, false);
+                    if (!saved.pWeapon)
+                        continue;
+
+                    // Melee weapons go back to the right hand even if they were somehow saved from the
+                    // left slot: a one-hander in the off hand needs a matching dual-wield perk and a
+                    // two-hander in the left slot cannot attack at all.
+                    const uint8_t animationType = saved.pWeapon->GetAnimationType();
+                    const bool alwaysRightHand = animationType >= TESObjectWEAP::kOneHandSword;
+                    const uint32_t slotIndex = CoopWorldStabilizer::PreferredWeaponSlotIndex(
+                        !alwaysRightHand && saved.SavedSlot == 0u);
+                    if (pActor->GetEquippedWeapon(slotIndex) == saved.pWeapon)
+                        continue;
+
+                    TESForm* pSlot = saved.pWeapon->UsesSingleHandEquipSlot(dom)
+                        ? (slotIndex == 1u ? dom.rightEquipSlot : dom.leftEquipSlot)
+                        : nullptr;
+                    pEquipMgr->Equip(pActor, saved.pWeapon, nullptr, 1, pSlot, false, true, false, false);
+                    spdlog::info("[RFAB EquipFix] naked-check restore actor {:X}: weapon {:X} -> slot {} (right hand now {:X})",
+                                 pActor->formID, saved.pWeapon->formID, slotIndex == 1u ? "right" : "left",
+                                 pActor->GetEquippedWeapon(1) ? pActor->GetEquippedWeapon(1)->formID : 0u);
                 }
             }
         }

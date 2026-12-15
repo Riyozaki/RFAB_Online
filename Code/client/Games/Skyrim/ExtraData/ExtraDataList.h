@@ -18,6 +18,12 @@ struct ExtraDataList
     bool Add(ExtraDataType aType, BSExtraData* apNewData);
     bool Remove(ExtraDataType aType, BSExtraData* apNewData);
 
+    // Unlinks the node of `aType` from the chain and clears its bitfield bit, without freeing the node: the mod
+    // does not know which allocator the node came from, and handing engine memory to the game heap would
+    // corrupt it. After this call Contains() and GetByType() no longer report the type, so engine code that
+    // loops "until the entry is gone" can leave. Returns true when a node was unlinked.
+    bool UnlinkByType(ExtraDataType aType) noexcept;
+
     uint32_t GetCount() const;
 
     void SetType(ExtraDataType aType, bool aClear);

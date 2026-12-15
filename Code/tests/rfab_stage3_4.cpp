@@ -511,9 +511,10 @@ TEST_CASE("Co-op Hardening & Mutation Twins: Epoch Ownership, Anti-Flap Hysteres
         REQUIRE(CoopOwnership::EvaluateVoluntaryClaim(1, 2, 1000, 1100, false, false, true, false, false, policy) ==
                 CoopOwnership::ClaimDecision::kRejectHoldWindowActive);
 
-        // Once 1600ms pass (or if Player 1 leaves range), calm handoff succeeds; connected downed owner still preserves hold window
+        // v3.2.10: after the hold window a live, in-range owner still keeps the actor (no voluntary re-grab);
+        // the calm handoff happens only when the owner is out of range (next assertion).
         REQUIRE(CoopOwnership::EvaluateVoluntaryClaim(1, 2, 1000, 2600, false, false, true, false, false, policy) ==
-                CoopOwnership::ClaimDecision::kAccept);
+                CoopOwnership::ClaimDecision::kRejectOwnerActiveInCombatOrNonLeader);
         REQUIRE(CoopOwnership::EvaluateVoluntaryClaim(1, 2, 1000, 1100, false, false, false, false, false, policy) ==
                 CoopOwnership::ClaimDecision::kAccept);
         REQUIRE(CoopOwnership::EvaluateVoluntaryClaim(1, 2, 1000, 1100, false, false, true, true, false, policy) ==

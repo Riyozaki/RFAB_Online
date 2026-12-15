@@ -24,7 +24,16 @@ struct RunnerService
      */
     template <class T> void Trigger(T acEvent)
     {
-        m_runner.Add([event = std::move(acEvent), this]() { m_dispatcher.trigger(std::move(event)); });
+        auto dispatch = [event = std::move(acEvent), this]() { m_dispatcher.trigger(std::move(event)); };
+        // TaskQueue::Drain() runs tasks while holding its non-recursive mutex: a nested
+        // Add() on this same thread re-locks the mutex (EDEADLK) and MSVC <mutex> turns
+        // that into a thrown system_error - which escaped noexcept task lambdas into
+        // std::terminate (silent both-clients CTD while looting a chest, 12-06 03:09).
+        // UnsafeAdd() is TiltedCore's lock-free path for code already inside Drain().
+        if (IsDrainingOnCurrentThread())
+            m_runner.UnsafeAdd(std::move(dispatch));
+        else
+            m_runner.Add(std::move(dispatch));
     }
 
     /**
@@ -33,6 +42,9 @@ struct RunnerService
     void Queue(std::function<void()> aFunctor) noexcept;
 
 private:
+    // True only on the thread currently inside OnUpdate()'s Drain() call.
+    static bool IsDrainingOnCurrentThread() noexcept;
+
     entt::dispatcher& m_dispatcher;
     TiltedPhoques::TaskQueue m_runner;
 };

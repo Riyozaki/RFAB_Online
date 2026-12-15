@@ -4,9 +4,13 @@
 #include <Games/References.h>
 #include <Games/Overrides.h>
 #include <CoopEquipGuard.h>
+#include <CoopWorldStabilizer.h>
+#include "RfabWeaponPreference.h" // v3.2.12 (C2)
+#include <Games/Skyrim/Forms/TESObjectWEAP.h>
 
 #include <Events/EquipmentChangeEvent.h>
 #include <chrono>
+#include <unordered_map>
 
 #include <World.h>
 
@@ -175,6 +179,14 @@ void EquipManager::UnequipAll(Actor* apActor)
     TiltedPhoques::ThisCall(s_unequipAll, this, apActor);
 }
 
+// v3.2.6: per (actor,item) timestamp of the last REPORTED equip on this client — UnEquipHook
+// uses it to refuse engine-initiated unequips of items we just put on. Stale incoming inventory
+// and outfit sweeps were auto-unequipping the fresh weapon within milliseconds and re-equipping
+// the other one — the perpetual 13985<->13986 swap that left bandits naked mid-fight (04.12 log:
+// equip 13986 -> unequip 13986 6 ms later, alternating every 10-50 s).
+static std::unordered_map<uint64_t, uint64_t> g_lastEquipReportMs;
+static constexpr uint64_t kFreshEquipWindowMs = 1000;
+
 void* TP_MAKE_THISCALL(EquipHook, EquipManager, Actor* apActor, TESForm* apItem, EquipData* apData)
 {
     // An equip in between: the unequips around it are not one retry loop
@@ -192,6 +204,15 @@ void* TP_MAKE_THISCALL(EquipHook, EquipManager, Actor* apActor, TESForm* apItem,
             return nullptr;
     }
 
+    // v3.2.12 (C2): remember deliberate main-hand choices (AI picks, peer-synced states) outside
+    // the materialization window; the spawn-window initial equip and RFAB's own template-outfit
+    // equips never update the preference (they are exactly what we restore *from*).
+    if (apData && apItem->formType == FormType::Weapon &&
+        !Actor::Is3DInitializationInProgress(apActor->formID))
+    {
+        RfabWeaponPreference::NoteWeaponEquipped(apActor->formID, apItem->formID, SteadyMilliseconds());
+    }
+
     // Consumables are "equipped" as well. We don't want this to sync, for several reasons.
     // The right hand item on the server would be overridden by the consumable.
     // Furthermore, the equip action on the other clients would doubly subtract the consumables.
@@ -206,9 +227,43 @@ void* TP_MAKE_THISCALL(EquipHook, EquipManager, Actor* apActor, TESForm* apItem,
 
         World::Get().GetRunner().Trigger(evt);
         if (apActor->formID != 0x14)
-            spdlog::info("[RFAB EquipSync] reported equip: actor {:X} item {:X} (type {}) count {}", apActor->formID, apItem->formID,
-                         static_cast<uint32_t>(apItem->formType), apData->count);
+            // v3.2.12 (B1): slot + origin identify which writer drove a churn swap (engine AI,
+            // RFAB scoped restore, or an applied snapshot) in the next field round.
+            spdlog::info("[RFAB EquipSync] reported equip: actor {:X} item {:X} (type {}) count {} slot {:X} origin {}",
+                         apActor->formID, apItem->formID, static_cast<uint32_t>(apItem->formType), apData->count,
+                         apData->pSlot ? apData->pSlot->formID : 0u,
+                         (ScopedEquipOverride::IsOverriden() || ScopedInventoryOverride::IsOverriden()) ? "rfab" : "engine");
+        g_lastEquipReportMs[(static_cast<uint64_t>(apActor->formID) << 32) | apItem->formID] = SteadyMilliseconds();
     }
+
+    // v3.2.9: 254 of 341 weapon equips in the 06.12 logs carried count 0 — the form was placed in the
+    // slot while the container never held an instance, so the actor had nothing to swing with. Rewriting
+    // the call argument (v3.2.6-3.2.8 "count normalized") does not create the instance, which is why
+    // `equipitem <same id>` failed while any other weapon worked at once: the other weapon arrived with
+    // its own instance. Put the missing instance into the container instead, silently.
+    if (apData && apItem->formType == FormType::Weapon)
+    {
+        if (apData->count <= 0)
+        {
+            apData->count = CoopWorldStabilizer::NormalizedEquipCount(apData->count);
+            spdlog::info("[RFAB EquipFix] weapon equip count normalized to 1: actor {:X} item {:X}",
+                         apActor->formID, apItem->formID);
+        }
+
+        const int existingCount = static_cast<int>(apActor->GetItemCountInInventory(apItem));
+        // A remote-owned actor belongs to its owner: only actors this client owns get instances created.
+        if (CoopWorldStabilizer::NeedsWeaponInstanceRepair(true, pExtension->IsLocal(), existingCount))
+        {
+            const int addCount = CoopWorldStabilizer::NormalizedEquipCount(apData->count);
+            // ScopedInventoryOverride keeps the repair local: the container really gets the instance, but
+            // HookAddInventoryItem will not raise InventoryChangeEvent / send a packet for it.
+            ScopedInventoryOverride invOverride;
+            apActor->AddObjectToContainer(reinterpret_cast<TESBoundObject*>(apItem), nullptr, addCount, nullptr);
+            spdlog::info("[RFAB EquipFix] weapon instance written into container: actor {:X} item {:X} count {}",
+                         apActor->formID, apItem->formID, addCount);
+        }
+    }
+
 
     ScopedUnequipOverride _;
 
@@ -223,6 +278,36 @@ void* TP_MAKE_THISCALL(UnEquipHook, EquipManager, Actor* apActor, TESForm* apIte
     const auto pExtension = apActor->GetExtension();
     if (!pExtension)
         return TiltedPhoques::ThisCall(RealUnEquip, apThis, apActor, apItem, apData);
+
+    // v3.2.6: refuse engine-initiated unequips of an item this client just equipped (<1 s ago) on
+    // local NPCs — stale inventory/outfit sweeps were ripping gear off within milliseconds (the
+    // naked-bandit war). Our own sync-apply paths (scoped overrides) are untouched, players are
+    // untouched (deliberate swaps), and the window is short: a genuine later change still lands.
+    if (pExtension->IsLocal() && apActor->formID != 0x14 && !ScopedEquipOverride::IsOverriden() &&
+        !ScopedInventoryOverride::IsOverriden())
+    {
+        const uint64_t freshKey = (static_cast<uint64_t>(apActor->formID) << 32) | apItem->formID;
+        const auto freshIt = g_lastEquipReportMs.find(freshKey);
+        const uint64_t freshNow = SteadyMilliseconds();
+        if (freshIt != g_lastEquipReportMs.end() && freshNow >= freshIt->second &&
+            freshNow - freshIt->second <= kFreshEquipWindowMs)
+        {
+            spdlog::info("[RFAB EquipGuard] suppressed fresh-unequip: actor {:X} item {:X} (equipped {} ms ago)",
+                         apActor->formID, apItem->formID, freshNow - freshIt->second);
+            return nullptr;
+        }
+        else if (freshIt != g_lastEquipReportMs.end() &&
+                 CoopWorldStabilizer::WithinSwapGuardUnequipWindow(freshNow, freshIt->second))
+        {
+            // v3.2.12 (B2): second-tier guard for the 6-9 s sword <-> shield / mace <-> crossbow
+            // reversal cycle measured in the 07.12 field log (EquipGuard even logged the loop:
+            // "Unequip of item 12EB6 on actor 543E6 repeated without end"). An NPC may not strip
+            // an item it received within this window; scoped RFAB paths never reach this branch.
+            spdlog::info("[RFAB EquipGuard] suppressed swap-guard unequip: actor {:X} item {:X} (equipped {} ms ago)",
+                         apActor->formID, apItem->formID, freshNow - freshIt->second);
+            return nullptr;
+        }
+    }
 
     // The ScopedInventoryOverride check is here to allow the item to be unequipped if it is removed
     // Without this check, the game will not accept null as a return, and it'll keep trying to unequip infinitely
@@ -265,8 +350,11 @@ void* TP_MAKE_THISCALL(UnEquipHook, EquipManager, Actor* apActor, TESForm* apIte
         World::Get().GetRunner().Trigger(evt);
         // Diagnostics for NPC armour desync ("naked guards"): one line per REPORTED unequip of a non-player actor.
         if (apActor->formID != 0x14)
-            spdlog::info("[RFAB EquipSync] reported unequip: actor {:X} item {:X} (type {}) count {}", apActor->formID, apItem->formID,
-                         static_cast<uint32_t>(apItem->formType), apData->count);
+            // v3.2.12 (B1): slot + origin, mirroring the equip line.
+            spdlog::info("[RFAB EquipSync] reported unequip: actor {:X} item {:X} (type {}) count {} slot {:X} origin {}",
+                         apActor->formID, apItem->formID, static_cast<uint32_t>(apItem->formType), apData->count,
+                         apData->pSlot ? apData->pSlot->formID : 0u,
+                         (ScopedEquipOverride::IsOverriden() || ScopedInventoryOverride::IsOverriden()) ? "rfab" : "engine");
     }
 
     spdlog::debug("UnEquipHook, actor: {:X}", apActor->formID);

@@ -67,6 +67,39 @@ bool ExtraDataList::Add(ExtraDataType aType, BSExtraData* apNewData)
     return true;
 }
 
+bool ExtraDataList::UnlinkByType(ExtraDataType aType) noexcept
+{
+    BSScopedLock<BSRecursiveLock> _(lock);
+
+    if (!Contains(aType))
+        return false;
+
+    BSExtraData* pPrevious = nullptr;
+    BSExtraData* pNode = data;
+    while (pNode && pNode->GetType() != aType)
+    {
+        pPrevious = pNode;
+        pNode = pNode->next;
+    }
+
+    // The bit is cleared in both cases: Contains() reads the bitfield only, and a bit without a node would
+    // make it lie about the list.
+    if (bitfield)
+        SetType(aType, true);
+
+    if (!pNode)
+        return false;
+
+    if (pPrevious)
+        pPrevious->next = pNode->next;
+    else
+        data = pNode->next;
+
+    // The node stays allocated on purpose (see the header).
+    pNode->next = nullptr;
+    return true;
+}
+
 uint32_t ExtraDataList::GetCount() const
 {
     uint32_t count = 0;

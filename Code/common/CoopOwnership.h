@@ -55,15 +55,95 @@ inline ClaimDecision EvaluateVoluntaryClaim(
     if (aChallengerDowned && aCurrentOwnerPlayerId != 0 && aCurrentOwnerValidAndInRange)
         return ClaimDecision::kRejectChallengerDowned;
 
-    // Sticky Host Cell Authority: when the PartyLeader (Host) enters a cell and claims a calm world NPC
-    // from a faster-loading guest, allow immediate takeover without waiting for MinVoluntaryHoldMs
-    // (safe from ping-pong because non-leaders are rejected while Host remains in range).
-    if (aCurrentOwnerPlayerId != 0 && aCurrentOwnerValidAndInRange && !aChallengerIsCalmPartyLeader)
+    // v3.2.10 — "Sticky Host Cell Authority" is GONE. Field evidence (07.12 logs): with it enabled the
+    // party leader stole a live, in-range guest's bandit on cell entry ("received local actor 36CE2" on
+    // BOTH clients), each client simulated its own copy and the second one ended up with a weapon-sheathed
+    // NPC that never swung. Ownership is simulation authority, not a privilege of the party leader.
+    // Ownership now only moves when the current owner is gone (disconnected / out of range) or hands it
+    // over explicitly; the hold window stays as the anti-flap floor for orphaned actors.
+    (void)aChallengerIsCalmPartyLeader;
+
+    if (aCurrentOwnerPlayerId != 0 && aCurrentOwnerValidAndInRange)
     {
+        // Live, connected, in-range owner: only the hold window decides, and after it ownership still
+        // stays (a calm actor is NOT up for grabs). Use EvaluateStickyOwnerClaim for that decision.
         if (aNowMs >= aLastChangedAtMs && (aNowMs - aLastChangedAtMs) < acConfig.MinVoluntaryHoldMs)
             return ClaimDecision::kRejectHoldWindowActive;
+        return ClaimDecision::kRejectOwnerActiveInCombatOrNonLeader;
     }
 
+    return ClaimDecision::kAccept;
+}
+
+/**
+ * v3.2.10 — deterministic ownership of a world actor (the "two owners" fix).
+ *
+ * Simulation authority for an actor must be unique at every instant. The only legitimate reasons to move
+ * it are:
+ *   - the current owner disconnected;
+ *   - the current owner is out of range of the actor (by REPLICATED coordinates, not a stale cell cache);
+ *   - the current actor is mid-combat and the challenger is not taking over a corpse.
+ *
+ * Party leadership is deliberately NOT a reason: it is social authority, not simulation authority. Using
+ * it as one produced the 07.12 defect where a live guest-owned bandit was reassigned to the host on cell
+ * entry, leaving two simulators and one weapon-sheathed NPC.
+ *
+ * @param aCurrentOwnerPlayerId      0 when the actor is unowned (orphan).
+ * @param aChallengerPlayerId        0 for server-initiated adoption.
+ * @param aCurrentOwnerConnected     the owner still has a live connection.
+ * @param aCurrentOwnerInRange       owner is within the actor's replicated range.
+ * @param aCurrentOwnerInCombat      the actor is in combat on the owner's side (never steal a live fight).
+ * @param aChallengerDowned          a downed player may not take over simulation.
+ * @param aExplicitOwnerHandoff      the current owner sent RequestOwnershipTransfer for this actor.
+ */
+struct StickyOwnerInput
+{
+    uint32_t CurrentOwnerPlayerId{0};
+    uint32_t ChallengerPlayerId{0};
+    bool CurrentOwnerConnected{false};
+    bool CurrentOwnerInRange{false};
+    bool CurrentOwnerInCombat{false};
+    bool ChallengerDowned{false};
+    bool ExplicitOwnerHandoff{false};
+    bool IsMount{false};
+    bool IsPlayerAvatar{false};
+    bool IsPlayerSummon{false};
+};
+
+[[nodiscard]] constexpr ClaimDecision EvaluateStickyOwnerClaim(
+    const StickyOwnerInput& acInput) noexcept
+{
+    // Player avatars and summons are pinned to their player for the whole session.
+    if (acInput.IsPlayerAvatar)
+        return ClaimDecision::kRejectPlayerAvatar;
+    if (acInput.IsPlayerSummon)
+        return ClaimDecision::kRejectSummonPinned;
+
+    // Already ours: idempotent refresh, never a second handoff.
+    if (acInput.ChallengerPlayerId != 0 && acInput.CurrentOwnerPlayerId == acInput.ChallengerPlayerId)
+        return ClaimDecision::kAlreadyOwner;
+
+    if (acInput.ChallengerDowned)
+        return ClaimDecision::kRejectChallengerDowned;
+
+    // Orphan (nobody owns it, or the owner object is gone): first connected challenger adopts it.
+    if (acInput.CurrentOwnerPlayerId == 0)
+        return ClaimDecision::kAccept;
+
+    // Owner explicitly handed it over (unload/unassign): accept unconditionally.
+    if (acInput.ExplicitOwnerHandoff)
+        return ClaimDecision::kAccept;
+
+    // Owner still connected and in range: the fight belongs to them. This is the branch that used to be
+    // bypassed for the party leader, which is exactly what produced two simulators.
+    if (acInput.CurrentOwnerConnected && acInput.CurrentOwnerInRange)
+    {
+        if (acInput.CurrentOwnerInCombat && !acInput.IsMount)
+            return ClaimDecision::kRejectOwnerActiveInCombatOrNonLeader;
+        return ClaimDecision::kRejectOwnerActiveInCombatOrNonLeader;
+    }
+
+    // Owner disconnected or left the area: transfer, including mounts.
     return ClaimDecision::kAccept;
 }
 

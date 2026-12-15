@@ -1,5 +1,6 @@
 #pragma once
 
+#include <common/RfabCombatPolicy.h>
 #include <common/RfabModpackCompat.h>
 #include <Games/Primitives.h>
 #include <Structs/GameId.h>
@@ -14,13 +15,14 @@ struct Actor;
 struct NotifyRfabProgressionEvent;
 class RfabFormResolver;
 
-struct RfabStandingPlayerSnapshotEntry
+struct RfabStandingTargetSnapshotEntry
 {
     uint32_t FormId{0};
     uint32_t HandleBits{0};
     uint32_t WorldSpaceId{0};
     uint32_t CellId{0};
     NiPoint3 Position{};
+    RfabCombatPolicy::ActorKind Kind{RfabCombatPolicy::ActorKind::OrdinaryNpc};
 };
 
 struct RfabCombatSnapshot
@@ -28,10 +30,12 @@ struct RfabCombatSnapshot
     bool Connected{false};
     bool InParty{false};
     bool AllyProtectionEnabled{true};
+    // FormIdToPlayerId contains human players only; summons keep a distinct role and target list.
     std::unordered_map<uint32_t, uint32_t> FormIdToPlayerId{};
+    std::unordered_map<uint32_t, RfabCombatPolicy::ActorKind> FormIdToActorKind{};
     std::unordered_set<uint32_t> PartyMemberIds{};
-    std::vector<RfabStandingPlayerSnapshotEntry> StandingPlayers{};
-    std::vector<RfabStandingPlayerSnapshotEntry> StandingSummons{};
+    std::vector<RfabStandingTargetSnapshotEntry> StandingPlayers{};
+    std::vector<RfabStandingTargetSnapshotEntry> StandingSummons{};
 };
 
 /**
@@ -68,6 +72,10 @@ public:
         bool aIsBeneficialHealOrBuff) noexcept;
 
     static void CollectPartyPeerActorFormIds(
+        const RfabCombatSnapshot& acSnapshot,
+        TiltedPhoques::Vector<uint32_t>& aOutFormIds) noexcept;
+
+    static void CollectPartyAggroTargetActorFormIds(
         const RfabCombatSnapshot& acSnapshot,
         TiltedPhoques::Vector<uint32_t>& aOutFormIds) noexcept;
 

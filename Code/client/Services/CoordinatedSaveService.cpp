@@ -5,6 +5,8 @@
 
 #include <World.h>
 #include <Utils.h>
+#include <common/CoopAnimationState.h>
+#include <common/CoopAnimationState.h>
 #include <common/CoopCheckpointStore.h>
 #include <common/CoopOwnership.h>
 #include <common/CoopWorldStabilizer.h>
@@ -359,6 +361,23 @@ void CoordinatedSaveService::PrepareEngineForWorldLoad(const char* acpFileName) 
     m_deferredInSessionRollback.reset();
 
     m_transport.ClearPausedInboundPackets();
+
+    // Party wipe reloads the .ess while the host is still lying in native bleedout (both players
+    // down is exactly what triggers the wipe). Loading from that stuck posture hung
+    // BGSSaveLoadGame::LoadGame on the host in every wipe observed (12-05, 12-06 x2): the main
+    // thread never returned and no crash entry was written, while the friend client reloaded fine
+    // from a short bleedout. Clear the bleedout flags synchronously first; ResetAllStates below
+    // restores health so the engine can finish the native bleedoutStop transition.
+    if (PlayerCharacter* pPlayer = PlayerCharacter::Get();
+        pPlayer && pPlayer->actorState.IsBleedingOut())
+    {
+        pPlayer->SetEssentialEx(true);
+        pPlayer->SetNoBleedoutRecovery(false);
+        (void)CoopAnimationState::NormalizePostReviveActorState(pPlayer->actorState.flags1,
+                                                                 pPlayer->actorState.flags2);
+        spdlog::info("[RFAB Reload] local player was bleeding out - posture normalized before engine load");
+    }
+
     m_world.GetDownedStateService().ResetAllStates();
     m_world.GetRfabAdapterService().NotifySaveLoadReset();
     m_world.GetCharacterService().BeginEngineWorldLoad();
@@ -407,6 +426,7 @@ void CoordinatedSaveService::NotifyEngineSaveCompleted(const char* acpFileName) 
 
 void CoordinatedSaveService::NotifyEngineLoadCompleted(const char* acpFileName, bool aSucceeded) noexcept
 {
+    spdlog::info("[RFAB Reload] notify-complete ok={}", aSucceeded);
     m_world.GetCharacterService().EndEngineWorldLoad();
 
     const std::string norm = RfabCompat::Detail::NormalizeSaveSlotStem(acpFileName ? acpFileName : "");
@@ -1112,6 +1132,10 @@ void CoordinatedSaveService::ApplyInSessionRollback(const NotifyExecuteLoad& acM
 
 void CoordinatedSaveService::OnNotifyExecuteLoad(const NotifyExecuteLoad& acMessage) noexcept
 {
+    spdlog::info("[wipe] ExecuteLoad received slot='{}' epoch={} inSessionRollback={} partyWipe={}",
+                 std::string_view(acMessage.SlotName.c_str(), acMessage.SlotName.size()),
+                 acMessage.EpochId, acMessage.UseInSessionRollback, acMessage.IsPartyWipe);
+
     if (!acMessage.Message.empty())
         Utils::ShowHudMessage(acMessage.Message);
 
@@ -1123,10 +1147,12 @@ void CoordinatedSaveService::OnNotifyExecuteLoad(const NotifyExecuteLoad& acMess
             pUi->CloseAllMenus();
         if (statsOpen || m_world.IsPausedPumpActive())
         {
+            spdlog::info("[wipe] ExecuteLoad deferred (stats menu or paused pump active)");
             m_deferredInSessionRollback = std::make_unique<NotifyExecuteLoad>(aMsg);
             return;
         }
         ApplyInSessionRollback(aMsg);
+        spdlog::info("[wipe] ExecuteLoad applied as in-session rollback");
     };
 
     if (acMessage.UseInSessionRollback)

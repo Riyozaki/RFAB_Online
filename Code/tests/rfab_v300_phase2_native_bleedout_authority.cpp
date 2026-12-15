@@ -183,6 +183,8 @@ TEST_CASE("RFAB v3.0 Phase 2.3: Sticky Host Cell Authority & deterministic Auto-
 
         // Faster-loading Guest (player 2) claimed calm dungeon NPC at t=1000ms; Host (player 1) enters cell at t=1200ms:
         // Host immediately claims calm NPC without getting stuck behind 1500ms hold!
+        // v3.2.10: a live, in-range owner keeps simulation authority even for the calm party leader.
+        // The old expectation (kAccept) is the exact defect that produced two simulators per bandit.
         REQUIRE(CoopOwnership::EvaluateVoluntaryClaim(
                     2u, 1u, 1000u, 1200u,
                     /*isPlayer=*/false,
@@ -191,7 +193,7 @@ TEST_CASE("RFAB v3.0 Phase 2.3: Sticky Host Cell Authority & deterministic Auto-
                     /*ownerDowned=*/false,
                     /*challengerDowned=*/false,
                     cfg,
-                    /*challengerIsCalmPartyLeader=*/true) == CoopOwnership::ClaimDecision::kAccept);
+                    /*challengerIsCalmPartyLeader=*/true) == CoopOwnership::ClaimDecision::kRejectHoldWindowActive);
 
         // Non-leader (or combat NPC where challengerIsCalmPartyLeader == false) is still blocked by 1500ms hold window
         REQUIRE(CoopOwnership::EvaluateVoluntaryClaim(

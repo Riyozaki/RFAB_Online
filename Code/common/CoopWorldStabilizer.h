@@ -183,11 +183,19 @@ namespace CoopWorldStabilizer
         bool aIsDead,
         bool aIsInCombat,
         uint32_t aCurrentRaceFormId,
-        uint32_t aExpectedRaceFormId) noexcept
+        uint32_t aExpectedRaceFormId,
+        bool aForceRaceMismatch = false) noexcept
     {
         if (aIsTemporaryActor || aIsPlayerOrClone || aHasLocalComponent || aIsDead || aIsInCombat)
             return false;
-        if (aCurrentRaceFormId == 0 || aExpectedRaceFormId == 0)
+        if (aExpectedRaceFormId == 0)
+            return false;
+        // v3.2.12: a dynamic 0xFF clone is a divergent roll by construction (even a same-race
+        // match can hide a different variant) — the caller forces the swap; the gates above
+        // (dead / in-combat / owner-side / network temp) still apply unchanged.
+        if (aForceRaceMismatch)
+            return true;
+        if (aCurrentRaceFormId == 0)
             return false;
         return aCurrentRaceFormId != aExpectedRaceFormId;
     }
@@ -226,9 +234,11 @@ namespace CoopWorldStabilizer
     }
 
     /**
-     * Symmetric co-op proximity aggro check for locally-owned active enemies when a Remote Player
-     * Clone approaches closely while the owning Host player stands farther back.
-     * Never wakes sleeping/furniture Draugr, ethereal/statue actors (`IsGhost`), or scripted scenes.
+     * Symmetric co-op proximity aggro check for a locally-owned enemy and one specific remote-player target.
+     * Hostility must be true for that exact target; do not borrow it from the local owner.
+     * Never wakes ethereal/statue actors (`IsGhost`) or scripted scenes. Furniture-seated hostiles
+     * DO wake (v3.2.6): hostility + proximity is exactly the vanilla "bandit leaves the seat and
+     * fights" trigger — the old furniture block hid chair-locked bandits for entire fights.
      */
     [[nodiscard]] constexpr bool ShouldWakeLocalHostileNpcForPeer(
         bool aNpcIsDead,
@@ -236,9 +246,9 @@ namespace CoopWorldStabilizer
         bool aNpcIsPlayerOrClone,
         bool aNpcIsTeammateOrCommanded,
         bool aNpcIsGhost,
-        bool aNpcHasFurniture,
+        [[maybe_unused]] bool aNpcHasFurniture, // no longer blocks the wake (v3.2.6); kept for call-site stability
         bool aNpcIsInScene,
-        bool aNpcIsHostileToParty,
+        bool aNpcIsHostileToTarget,
         bool aPeerIsDeadOrDowned,
         bool aPeerIsSneaking,
         bool aPeerIsGhost,
@@ -249,7 +259,7 @@ namespace CoopWorldStabilizer
     {
         if (aNpcIsDead || aNpcIsInCombat || aNpcIsPlayerOrClone || aNpcIsTeammateOrCommanded)
             return false;
-        if (aNpcIsGhost || aNpcHasFurniture || aNpcIsInScene || !aNpcIsHostileToParty)
+        if (aNpcIsGhost || aNpcIsInScene || !aNpcIsHostileToTarget)
             return false;
         if (aPeerIsDeadOrDowned || aPeerIsSneaking || aPeerIsGhost)
             return false;
@@ -266,6 +276,23 @@ namespace CoopWorldStabilizer
     [[nodiscard]] constexpr bool ShouldFreezeCorpseInterpolation(bool aIsDead) noexcept
     {
         return aIsDead;
+    }
+
+    /**
+     * v3.2.7 - corpse LOOT ACTIVATOR alignment. The freeze above stops remote interpolation from
+     * yanking the reference, but the visible Havok ragdoll still settles away from the now-static
+     * ref (live interpolation may also have left the ref behind a sprinting actor), so the loot
+     * bounding box sits metres from the body (field: loot hitboxes crooked, pixel hunting).
+     * While dead, InterpolationSystem throttled-snaps the ref to the visual skeleton; this
+     * predicate gates sane, small corrections only.
+     */
+    [[nodiscard]] constexpr bool ShouldAlignCorpseActivatorToRagdoll(
+        bool aIsDeadCorpse, float aRefToVisualDistSq) noexcept
+    {
+        if (!aIsDeadCorpse)
+            return false;
+        // > 0.5 u filters the settled/no-op case; < 4000 u rejects teleports and scripted Moves.
+        return aRefToVisualDistSq > (0.5f * 0.5f) && aRefToVisualDistSq < (4000.0f * 4000.0f);
     }
 
     /**
@@ -555,5 +582,107 @@ namespace CoopWorldStabilizer
         bool aIsPlayerActor) noexcept
     {
         return aWorldReadyAndConnected && aHasActorAndExtension && !aIsRemoteActor && !aIsPlayerActor;
+    }
+
+    /**
+     * Gate for `Actor::ReassertEquippedWeapon` (v3.2.8). A mid-fight ownership grant skips
+     * `EvaluatePackage()` on purpose (v3.2.7: re-running packages cancels the attack run-up), and that
+     * also stopped the equipment the actor arrived with from ever being applied on the new owner: the
+     * NPC keeps a valid combat target and walks, but no CombatAction is produced — the hands-down
+     * bandit of the 06.12 field log (npc 36CE1: "reported equip 13984 (type 41) count 0", then a bare
+     * unequip and no attack for the rest of the fight; 7 of 103 actors ended unarmed).
+     *
+     * Never refresh on the local player, on a corpse, or for an actor that is not engaged; never while a
+     * swing is in flight (`aInMidSwing` = meleeAttackState, ActorState::flags1 bits 28..31 — a re-equip
+     * cancels it, which is the v3.2.6 regression this whole path is built around). An empty right hand is
+     * always repaired (the outfit path now restores the weapon too). The "draw flag is set but this client
+     * never armed the actor" repair is opt-in per call site (`aAllowDrawFlagRefresh`): the ownership grant
+     * fires once, while the 750 ms aggro scan must not keep poking healthy fighters.
+     */
+    [[nodiscard]] constexpr bool ShouldReassertNpcWeaponAfterGrant(
+        bool aIsLocalPlayerForm,
+        bool aIsDead,
+        bool aIsEngagedInCombat,
+        bool aInMidSwing,
+        bool aHasRightHandWeapon,
+        bool aWeaponStateMarkedDrawn,
+        bool aAllowDrawFlagRefresh) noexcept
+    {
+        if (aIsLocalPlayerForm || aIsDead || !aIsEngagedInCombat)
+            return false;
+        if (aInMidSwing)
+            return false;
+        if (!aHasRightHandWeapon)
+            return true;
+        return aAllowDrawFlagRefresh && aWeaponStateMarkedDrawn;
+    }
+
+    /**
+     * v3.2.9 — slot index convention, copied from `Actor::GetEquippedWeapon` (Actor.cpp:651):
+     * slot 0 is `middleProcess->leftEquippedObject`, slot 1 is `rightEquippedObject`. The 06.12 logs
+     * showed the naked-check restore in InventoryService reading them the other way round, so a
+     * sword+shield bandit came back with the shield in the right hand and a two-hander came back in
+     * the LEFT slot — which cannot swing. Melee weapons, bows and staves therefore always go to the
+     * right hand; only a shield (a light-armour/armour item occupying the left slot) may sit on the left.
+     */
+    [[nodiscard]] constexpr uint32_t PreferredWeaponSlotIndex(bool aIsShield) noexcept
+    {
+        return aIsShield ? 0u : 1u;
+    }
+
+    /**
+     * v3.2.9 — equip counts. 254 of 341 weapon equips in the 06.12 logs carried `count 0`: the *form* is
+     * placed in the slot but the container never holds an instance, so the engine has nothing to swing
+     * with — and `equipitem <same id>` from the console does nothing, while any other weapon works
+     * immediately (it brings a real instance with it). Non-positive counts are replaced by exactly one
+     * instance, never by the requested amount (a queue-equip of 5 arrows is not 5 swords).
+     */
+    [[nodiscard]] constexpr int NormalizedEquipCount(int aRequestedCount) noexcept
+    {
+        return aRequestedCount > 0 ? aRequestedCount : 1;
+    }
+
+    /**
+     * v3.2.9 — a weapon form that is worn but has no instance in the container needs repair (EquipManager
+     * hook writes the instance back). `aContainerCount` is the matching entry of ExtraContainerChanges,
+     * 0 when the weapon is absent from the inventory.
+     */
+    [[nodiscard]] constexpr bool NeedsWeaponInstanceRepair(
+        bool aIsWeaponForm,
+        bool aIsLocalActor,
+        int aContainerCount) noexcept
+    {
+        return aIsWeaponForm && aIsLocalActor && aContainerCount <= 0;
+    }
+
+    // ---- v3.2.12 apply-chain guards ----
+
+    /** Pre-3D template-swap skip: an already-static base is a no-op; a dynamic 0xFF clone whose
+     *  template merely resolves to the expected static must still be swapped — the clone carries
+     *  its own independent roll (the 07.12 field divergences: DC561 sabrecat vs bear, 847B5
+     *  sabrecat vs "flying troll"). */
+    [[nodiscard]] constexpr bool ShouldSkipPre3DTemplateSwap(
+        bool aBaseIsTemporary,
+        bool aBaseMatchesExpected,
+        bool aResolvedMatchesExpected) noexcept
+    {
+        return aBaseMatchesExpected || (!aBaseIsTemporary && aResolvedMatchesExpected);
+    }
+
+    /** Second-tier unequip guard window: the 1 s fresh window does not cover the 6-9 s
+     *  sword <-> shield / mace <-> crossbow reversal cycle measured in the 07.12 field log.
+     *  An item received within this window may not be engine-stripped by a local NPC; RFAB
+     *  scoped paths bypass the hook branch entirely (override checks upstream). */
+    static constexpr uint64_t kSwapGuardUnequipWindowMs = 10000;
+
+    [[nodiscard]] constexpr bool WithinSwapGuardUnequipWindow(uint64_t aNowMs, uint64_t aEquippedAtMs) noexcept
+    {
+        return aNowMs >= aEquippedAtMs && (aNowMs - aEquippedAtMs) <= kSwapGuardUnequipWindowMs;
+    }
+
+    /** True when any coordinate is non-zero — a (0,0,0) transform means "unknown". */
+    [[nodiscard]] constexpr bool HasNonZeroPosition(float aX, float aY, float aZ) noexcept
+    {
+        return aX != 0.f || aY != 0.f || aZ != 0.f;
     }
 } // namespace CoopWorldStabilizer

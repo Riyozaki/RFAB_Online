@@ -159,7 +159,7 @@ void ActorValueService::BroadcastActorValues() noexcept
         {
             if ((isPlayer && i == ActorValueInfo::kDragonSouls) || i == ActorValueInfo::kInfamy)
                 continue;
-            
+
             float newValue = pActor->GetActorValue(i);
             float oldValue = actorValuesComponent.CurrentActorValues.ActorValuesList[i];
             if (newValue != oldValue)
@@ -453,7 +453,10 @@ void ActorValueService::OnHealthChangeBroadcast(const NotifyHealthChangeBroadcas
             if (pAttacker)
             {
                 const auto* pAttackerExt = pAttacker->GetExtension();
-                if (pAttackerExt && pAttackerExt->IsPlayer())
+                const bool isPlayerOrSummon =
+                    pAttackerExt &&
+                    (pAttackerExt->IsPlayer() || pAttacker->IsPlayerSummon() || pAttackerExt->IsPlayerSummonFlag());
+                if (isPlayerOrSummon)
                 {
                     // Party-peer damage (weapon, arrow or spell) is applied here through ForceActorValue on the
                     // authoritative owner's client and never passes through Actor::DamageActor, so

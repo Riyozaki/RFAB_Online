@@ -670,6 +670,22 @@ void DownedStateService::ResetAllStates() noexcept
 
 void DownedStateService::OnConnected(const ConnectedEvent&) noexcept
 {
+    // Any future std::terminate (uncaught exception in a noexcept handler) must leave a trace:
+    // critical line + raw stack frames (symbolizable against the shipped PDB) before abort.
+    static std::atomic<bool> s_terminateHooked{false};
+    if (!s_terminateHooked.exchange(true))
+    {
+        std::set_terminate([]() {
+            void* stack[24];
+            const unsigned frames = CaptureStackBackTrace(0, 24, stack, nullptr);
+            spdlog::critical("TERMINATE (uncaught exception in noexcept code), stack follows:");
+            for (unsigned i = 0; i < frames; ++i)
+                spdlog::critical("  frame[{}] = 0x{:X}", i, reinterpret_cast<uintptr_t>(stack[i]));
+            spdlog::shutdown();
+            abort();
+        });
+    }
+
     m_downedSystemEnabledCached.store(m_world.GetServerSettings().DownedSystemEnabled, std::memory_order_release);
     ResetAllStates();
     if (PlayerCharacter* pPlayer = PlayerCharacter::Get())
@@ -783,9 +799,12 @@ void DownedStateService::RedirectHostileAggroAwayFromActor(Actor* apDownedActor)
         if (auto* pExt = pNpc->GetExtension(); pExt && (pExt->IsPlayer() || pExt->IsRemote()))
             continue;
 
-        Actor* pCurrentTarget = pNpc->GetCombatTarget();
-        if (!pCurrentTarget && pNpc->pCombatController && pNpc->pCombatController->targetHandle != 0)
+        // Use the controller handle first: SetCombatTargetEx and the AI hook both operate on this target.
+        Actor* pCurrentTarget = nullptr;
+        if (pNpc->pCombatController && pNpc->pCombatController->targetHandle != 0)
             pCurrentTarget = Cast<Actor>(TESObjectREFR::GetByHandle(pNpc->pCombatController->targetHandle));
+        if (!pCurrentTarget)
+            pCurrentTarget = pNpc->GetCombatTarget();
 
         if (pCurrentTarget == apDownedActor)
         {
@@ -794,6 +813,8 @@ void DownedStateService::RedirectHostileAggroAwayFromActor(Actor* apDownedActor)
             pNpc->SetCombatTargetEx(pNearestLivingAlly);
             if (!pNpc->IsInCombat())
                 pNpc->StartCombat(pNearestLivingAlly);
+            spdlog::info("[coop-aggro] downed-redirect npc={:X} from={:X} -> target={:X}",
+                         pNpc->formID, apDownedActor->formID, pNearestLivingAlly->formID);
         }
     }
 }
@@ -1229,6 +1250,7 @@ void DownedStateService::OnNotifyReviveState(const NotifyReviveState& acMessage)
         break;
 
     case NotifyReviveState::ReviveStatus::PartyWipeImminent:
+        spdlog::info("[wipe] PartyWipeImminent notify received (HUD shown)");
         Utils::ShowHudMessage(String("Весь отряд пал — перезагрузка последнего чекпоинта..."));
         break;
     }

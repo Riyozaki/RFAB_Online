@@ -11,6 +11,7 @@
 
 #include <Games/Overrides.h>
 #include <Games/References.h>
+#include <Services/CoopHandoffTransform.h> // v3.2.12 (E1x)
 #include <Games/TES.h>
 #include <Games/Misc/SubtitleManager.h>
 
@@ -229,14 +230,25 @@ void SanitizeActorCombatStateForLocalOwnership(Actor* apActor) noexcept
     if (!apActor || apActor->formID == 0x14 || apActor->IsDead())
         return;
 
+    // v3.2.7: ownership re-grants arrive in waves (server reassignment after a party wipe, claim
+    // churn): the v3.2.6 field log recorded 70 grants in one session, several mid-fight. The
+    // normalize + attackStop/staggerStop/recoilStop block below cancels an in-progress swing and
+    // zeroes meleeAttackState, leaving live bandits standing hands-down with the sword sheathed.
+    // In-combat actors keep their flags and animation graph untouched; AV/infamy repair below
+    // stays unconditional, and the full reset still runs on every non-combat grant (spawn, wipe
+    // reload, stuck-chair recovery).
+    const bool inCombatNow = apActor->IsInCombat();
+
     // Clear stuck transient ActorState bits copied mid-action while the NPC was Remote:
     // - flags1 bits 28..31 (meleeAttackState), bits 25..27 (knockState), & stale SitSleepState (bits 14..17)
     //   when no valid nearby furniture is occupied or weapons are already drawn
     // - flags2 bits 10..11 (recoil), bit 13 (staggered), & intermediate weapon draw/sheathe transition states
-    const bool forceDefaultFurnitureExit = CoopAnimationState::NormalizeLocalOwnershipActorState(
-        apActor->actorState.flags1,
-        apActor->actorState.flags2,
-        apActor->HasValidNearbyFurniture());
+    const bool forceDefaultFurnitureExit = inCombatNow
+        ? false
+        : CoopAnimationState::NormalizeLocalOwnershipActorState(
+            apActor->actorState.flags1,
+            apActor->actorState.flags2,
+            apActor->HasValidNearbyFurniture());
 
     if (!IsActorLiveInAttachedCellWith3D(apActor))
         return;
@@ -264,7 +276,7 @@ void SanitizeActorCombatStateForLocalOwnership(Actor* apActor) noexcept
         apActor->ForceActorValue(ActorValueOwner::ForceMode::DAMAGE, ActorValueInfo::kInfamy, 0.0f);
     }
 
-    if (apActor->animationGraphHolder.IsReady())
+    if (!inCombatNow && apActor->animationGraphHolder.IsReady())
     {
         const bool prevForce = g_forceAnimation;
         g_forceAnimation = true;
@@ -661,8 +673,18 @@ bool CharacterService::TakeOwnership(const uint32_t acFormId, const uint32_t acS
     pExtension->SetRemote(false);
     SanitizeActorCombatStateForLocalOwnership(pActor);
     pExtension->SetNakedDeadline();
-    if (!pActor->IsDead() && pActor->formID != 0x14)
+    // v3.2.7: re-running packages on a mid-fight re-grant interrupts the attack run-up; the
+    // combat package is already active and native AI re-evaluates on its own transitions.
+    if (!pActor->IsDead() && pActor->formID != 0x14 && !pActor->IsInCombat())
         pActor->EvaluatePackage();
+
+    // v3.2.8: the skip above is right about packages, but it also left the *equipment* of a mid-fight
+    // grant unapplied on this client — the NPC kept its combat target and walked with no weapon state
+    // (06.12 field log, npc 36CE1, "hands down" for the rest of the fight). Re-asserting the worn weapon
+    // is the repair `equipitem <id>` performs by hand: no package re-run, no animation flag touched, so
+    // the v3.2.7 attack run-up stays intact.
+    if (!pActor->IsDead() && pActor->formID != 0x14 && pActor->IsInCombat())
+        pActor->ReassertEquippedWeapon("takeover", true, true);
 
     const uint64_t effectiveEpoch = aOwnershipEpoch != 0 ? aOwnershipEpoch : m_ownershipEpochTracker.GetEpoch(acServerId);
     m_cachedRemoteSpawns.erase(acServerId);
@@ -812,6 +834,13 @@ void CharacterService::OnActorRemoved(const ActorRemovedEvent& acEvent) noexcept
         }
     }
 
+    // v3.2.6: local-ownership grace window — transient NiNode flickers must not cancel fresh
+    // ownership (the assign->cancel loops of the 04.12 log). Full logic lives in
+    // CharacterOwnershipRemovalSubservice.cpp to keep this coordinator under the rfab_v300_phase5
+    // line budget (modular-decomposition contract).
+    if (m_world.all_of<LocalComponent>(cId) && !TryHandleLocalActorRemoval(cId, acEvent.FormId))
+        return;
+
     const auto* pRemovedForm = m_world.try_get<FormIdComponent>(cId);
     const uint32_t removedFormId = pRemovedForm ? pRemovedForm->Id : acEvent.FormId;
     CancelServerAssignment(cId, removedFormId);
@@ -829,6 +858,9 @@ void CharacterService::OnActorRemoved(const ActorRemovedEvent& acEvent) noexcept
 
 void CharacterService::OnUpdate(const UpdateEvent& acUpdateEvent) noexcept
 {
+    // v3.2.6: recover or expire deferred local-removal marks (CharacterOwnershipRemovalSubservice.cpp).
+    SweepLocalRemovalGrace();
+
     if (!m_pendingLocalTempSpawns.empty())
     {
         Vector<entt::entity> readyEntities;
@@ -1302,13 +1334,32 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
         return;
     }
 
-    // TODO: how could this possibly trigger?
-    // it's kinda interfering with my WaitingFor3D code
-    if (acMessage.PlayerId != 0)
+    const auto* pActorExt = pActor->GetExtension();
+    const Actor* pCommandingActor = pActor->GetCommandingActor();
+    const bool isPlayerSummon =
+        pActor->IsPlayerSummon() ||
+        (pActorExt && pActorExt->IsPlayerSummonFlag()) ||
+        (pCommandingActor &&
+         (pCommandingActor->formID == 0x14 ||
+          (pCommandingActor->GetExtension() && pCommandingActor->GetExtension()->IsPlayer())));
+    const bool isHumanPlayerActor = pActor->formID == 0x14;
+    bool coopSnapshotChanged = isPlayerSummon && !isHumanPlayerActor;
+
+    // The server intentionally returns the summoner's PlayerId for a player summon. Keep that owner
+    // identity separate: only form 0x14 is this client's human player and may carry PlayerComponent.
+    if (acMessage.PlayerId != 0 && isHumanPlayerActor)
     {
         m_world.emplace_or_replace<PlayerComponent>(cEntity, acMessage.PlayerId);
-        m_world.GetRfabAdapterService().RefreshCoopCombatSnapshot();
+        coopSnapshotChanged = true;
     }
+    else if (m_world.any_of<PlayerComponent>(cEntity))
+    {
+        m_world.remove<PlayerComponent>(cEntity);
+        coopSnapshotChanged = true;
+    }
+
+    if (coopSnapshotChanged)
+        m_world.GetRfabAdapterService().RefreshCoopCombatSnapshot();
 
     if (acMessage.Owner)
     {
@@ -1400,7 +1451,7 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
 
         pActor->GetExtension()->SetRemote(false);
         SanitizeActorCombatStateForLocalOwnership(pActor);
-        if (!pActor->IsDead() && pActor->formID != 0x14)
+        if (!pActor->IsDead() && pActor->formID != 0x14 && !pActor->IsInCombat())
             pActor->EvaluatePackage();
 
         if (auto* pEarlyAnimComponent = m_world.try_get<EarlyAnimationBufferComponent>(cEntity))
@@ -1444,6 +1495,19 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
                 (void)ReconcileLoadedRemoteSpeciesMismatch(pActor, modelIt->second.SpawnRequest.BaseId);
         }
 
+        // v3.2.10 — local -> remote handoff. This client may have been simulating the actor a moment ago
+        // (07.12: both clients logged "received local actor 36CE2"). Everything it applied locally has to be
+        // replaced by the owner's authoritative state, otherwise the puppet keeps a weapon that only this
+        // client ever instanced and the draw flag lands on an empty hand: aggro, no swings.
+        const bool wasLocallyOwned = m_world.all_of<LocalComponent>(cEntity);
+        if (wasLocallyOwned)
+        {
+            m_world.remove<LocalComponent>(cEntity);
+            m_world.remove<LocalAnimationComponent>(cEntity);
+            spdlog::info("[RFAB Handoff] npc={:X} local -> remote (serverId {:X}, epoch {}), de-localized and re-syncing",
+                         pActor->formID, acMessage.ServerId, acMessage.OwnershipEpoch);
+        }
+
         m_world.emplace_or_replace<RemoteComponent>(cEntity, acMessage.ServerId, formIdComponent->Id);
 
         pActor->GetExtension()->SetRemote(true);
@@ -1458,9 +1522,18 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
 #endif
 
         // Equip inventory immediately only if 3D is already loaded; otherwise WaitingFor3D applies it once GetNiNode() != nullptr.
+        // v3.2.11 revert: never FORCE the inventory application on a handoff — the forced
+        // re-set raced the engine's own container writes and ping-ponged item counts +/-1
+        // (x10 within 2 s on 07.12) until the actor crashed. The equality shortcut plus the
+        // explicit outfit-weapon re-assert is the supported path.
         if (pActor->GetNiNode() && !pActor->IsStillLoading())
             pActor->SetActorInventory(acMessage.CurrentInventory);
         pActor->SetActorValues(acMessage.AllActorValues);
+
+        // v3.2.11 revert: no inline SetWeaponDrawnEx() here (v3.2.10 bypassed the delayed,
+        // bounded ApplyCachedWeaponDraws() path and crashed on a half-handed-off actor —
+        // 07.12 RCX=0). The draw flag stays staged in m_weaponDrawUpdates below and is
+        // applied by that path once the actor is whole.
 
         if (pActor->IsDead() != acMessage.IsDead)
             acMessage.IsDead ? KillActorSuppressingDuplicateXp(pActor) : pActor->ResurrectInPlace();
@@ -1971,7 +2044,7 @@ void CharacterService::CancelServerAssignment(const entt::entity aEntity, const 
                     if (IsActorLiveInAttachedCellWith3D(pActor))
                     {
                         SanitizeActorCombatStateForLocalOwnership(pActor);
-                        if (!pActor->IsDead() && pActor->formID != 0x14)
+                        if (!pActor->IsDead() && pActor->formID != 0x14 && !pActor->IsInCombat())
                             pActor->EvaluatePackage();
                     }
                 }
@@ -2005,25 +2078,13 @@ void CharacterService::CancelServerAssignment(const entt::entity aEntity, const 
 
         if (pActor)
         {
-            if (!pActor->IsTemporary())
-            {
-                auto& modSystem = m_world.GetModSystem();
-
-                if (TESWorldSpace* pWorldSpace = pActor->GetWorldSpace())
-                {
-                    if (!modSystem.GetServerModId(pWorldSpace->formID, request.WorldSpaceId))
-                        spdlog::error("World space id not found, despite having a world space, {:X}", pWorldSpace->formID);
-                }
-
-                if (TESObjectCELL* pCell = pActor->GetParentCell())
-                {
-                    if (!modSystem.GetServerModId(pCell->formID, request.CellId))
-                        spdlog::error("Cell id not found, despite having a cell, {:X}", pCell->formID);
-                }
-
-                request.Position = pActor->position;
-            }
+            // v3.2.12 (E1): FF refs included (old !IsTemporary() skip gave zeros) + cache feed.
+            RfabFillHandoffFromActor(aFormId, m_world.GetModSystem(), pActor, request);
         }
+
+        // v3.2.12 (E1): last-good-transform fallback; v3.2.12 (E2): loud when still unusable.
+        if (RfabApplyHandoffTransformFallback(aFormId, request))
+            RfabWarnUnusableRelinquish(aFormId, request);
 
 
         spdlog::info(
@@ -2164,7 +2225,11 @@ void CharacterService::DematerializeRemoteView(entt::entity aEntity, RemoteEntit
     Actor* pActor = formId != 0 ? Cast<Actor>(TESForm::GetById(formId)) : nullptr;
     const bool isNetworkActor =
         (apModel && apModel->SpawnRequest.FormId == GameId{}) || IsNetworkCreatedActor(pActor);
-    const bool wasPlayer = m_world.all_of<PlayerComponent>(aEntity) || (apModel && apModel->SpawnRequest.IsPlayer);
+    const auto* pActorExt = pActor ? pActor->GetExtension() : nullptr;
+    const bool wasHumanOrSummon =
+        m_world.all_of<PlayerComponent>(aEntity) ||
+        (apModel && (apModel->SpawnRequest.IsPlayer || apModel->SpawnRequest.IsPlayerSummon)) ||
+        (pActor && (pActor->IsPlayerSummon() || (pActorExt && pActorExt->IsPlayerSummonFlag())));
 
     if (pActor && formId != 0x14)
     {
@@ -2181,7 +2246,7 @@ void CharacterService::DematerializeRemoteView(entt::entity aEntity, RemoteEntit
             if (IsActorLiveInAttachedCellWith3D(pActor))
             {
                 SanitizeActorCombatStateForLocalOwnership(pActor);
-                if (!pActor->IsDead() && pActor->formID != 0x14)
+                if (!pActor->IsDead() && pActor->formID != 0x14 && !pActor->IsInCombat())
                     pActor->EvaluatePackage();
             }
         }
@@ -2209,7 +2274,7 @@ void CharacterService::DematerializeRemoteView(entt::entity aEntity, RemoteEntit
     if (apModel)
         apModel->IsMaterialized = false;
 
-    if (wasPlayer)
+    if (wasHumanOrSummon)
         m_world.GetRfabAdapterService().RefreshCoopCombatSnapshot();
 }
 
@@ -2229,8 +2294,14 @@ bool CharacterService::ReconcilePlacedActorBaseFormInPlace(Actor* apActor, const
         return false;
 
     TESNPC* pResolvedCurrentBase = apActor->GetLeveledTemplateBase();
-    if (apActor->baseForm->formID == expectedFormId ||
-        (pResolvedCurrentBase && pResolvedCurrentBase->formID == expectedFormId))
+    const bool baseIsTemporary = (apActor->baseForm->formID & 0xFF000000u) == 0xFF000000u;
+    // v3.2.12 (A2): an FF clone whose template merely resolves to the published static still
+    // carries its own roll (07.12: DC561 sabrecat vs bear); only an already-static base is a
+    // no-op. The swap stays behind the !GetNiNode() guard below — no live 3D torn down here.
+    if (CoopWorldStabilizer::ShouldSkipPre3DTemplateSwap(
+            baseIsTemporary,
+            apActor->baseForm->formID == expectedFormId,
+            pResolvedCurrentBase && pResolvedCurrentBase->formID == expectedFormId))
     {
         return false;
     }
@@ -2290,6 +2361,10 @@ Actor* CharacterService::MaterializeRemoteView(
     const auto& acMessage = aModel.SpawnRequest;
     const NiPoint3 spawnPos = aModel.LatestPosition;
     const NiPoint3 spawnRot(glm::vec3(aModel.LatestRotation.x, 0.f, aModel.LatestRotation.y));
+
+    // v3.2.12 (E1): remember this materialization transform for handoff fallback.
+    if (const uint32_t refFormId = m_world.GetModSystem().GetGameId(acMessage.FormId); refFormId != 0)
+        RfabRememberHandoffValues(refFormId, m_world.GetModSystem(), apTargetCell, apTargetWorldSpace, spawnPos);
 
     Actor* pActor = nullptr;
 
@@ -2418,6 +2493,10 @@ Actor* CharacterService::MaterializeRemoteView(
             break;
         }
 
+        // v3.2.12 (A1): arm the pre-3D pin here too — every flap re-materializes through this
+        // path and previously left authBaseId == 0 (1 pin in the whole 07.12 session).
+        RecordAuthoritativePlacedBase(acMessage.FormId, acMessage.BaseId);
+
         // Reconcile placed `TESLevCharacter` template IN PLACE on the real `0x00..0xFE` Actor reference
         // so RFAB quest aliases, `MasterAmbushScript`, boss barriers, `OnDeath`, and `Location Cleared` never break!
         if (!acMessage.IsPlayer)
@@ -2427,7 +2506,19 @@ Actor* CharacterService::MaterializeRemoteView(
         }
 
         if (pActor->IsDisabled() && !acMessage.IsDead)
+        {
+            // The engine's EnableImpl() sweeps the reference's outfit (SkyrimSE.exe+0x28DBD0) before it re-applies
+            // it. Never start that while the engine is still building this reference's 3D on a job thread: that
+            // thread is adding and wearing the same outfit items, and the sweep then meets entries it cannot
+            // remove and never returns. On 03.12.2026 02:03 the main thread was found inside that sweep, and the
+            // last line of the log before it is another thread starting UpdateReference3D for FF000D1A. Should a
+            // sweep still stall, the RemoveItem hook gives the entry up (CoopOutfitSweepGuard.h).
+            // RunSpawnUpdates() -> ReconcileRemoteWorldViews() asks again on the next frame.
+            if (Actor::Is3DInitializationInProgress(pActor->formID))
+                return nullptr;
+
             pActor->EnableImpl();
+        }
     }
 
     if (!pActor)
@@ -2440,7 +2531,7 @@ Actor* CharacterService::MaterializeRemoteView(
     aModel.DematerializeGraceUntilMs = 0;
 
     pActor->GetExtension()->SetRemote(true);
-    pActor->GetExtension()->SetPlayer(acMessage.IsPlayer);
+    pActor->GetExtension()->SetPlayer(acMessage.IsPlayer && !acMessage.IsPlayerSummon);
     pActor->rotation.x = aModel.LatestRotation.x;
     pActor->rotation.z = aModel.LatestRotation.y;
 
@@ -2468,18 +2559,30 @@ Actor* CharacterService::MaterializeRemoteView(
 
     pActor->SetActorValues(acMessage.InitialActorValues);
 
-    if (acMessage.IsPlayer)
+    bool coopSnapshotChanged = false;
+    if (acMessage.IsPlayer && !acMessage.IsPlayerSummon)
     {
         pActor->SetIgnoreFriendlyHit(true);
         pActor->SetPlayerRespawnMode();
         m_world.emplace_or_replace<PlayerComponent>(aEntity, acMessage.PlayerId);
-        m_world.GetRfabAdapterService().RefreshCoopCombatSnapshot();
+        coopSnapshotChanged = true;
         if (m_world.GetDownedStateService().IsRemotePlayerDowned(acMessage.PlayerId))
             m_world.GetDownedStateService().ApplyRemoteActorDownedPosture(pActor, true);
     }
+    else if (m_world.any_of<PlayerComponent>(aEntity))
+    {
+        m_world.remove<PlayerComponent>(aEntity);
+        coopSnapshotChanged = true;
+    }
 
     if (acMessage.IsPlayerSummon)
+    {
         AssignRemoteSummonOwner(m_world, pActor, acMessage.PlayerId);
+        coopSnapshotChanged = true;
+    }
+
+    if (coopSnapshotChanged)
+        m_world.GetRfabAdapterService().RefreshCoopCombatSnapshot();
 
     auto& cacheComp = m_world.emplace_or_replace<CacheComponent>(aEntity);
     cacheComp.FactionsContent = acMessage.FactionsContent;
@@ -2638,7 +2741,7 @@ void CharacterService::RunLocalUpdates() const noexcept
                 {
                     pExt->SetRemote(false);
                     SanitizeActorCombatStateForLocalOwnership(pLocalActor);
-                    if (!pLocalActor->IsDead() && pLocalActor->formID != 0x14)
+                    if (!pLocalActor->IsDead() && pLocalActor->formID != 0x14 && !pLocalActor->IsInCombat())
                         pLocalActor->EvaluatePackage();
                 }
             }

@@ -43,6 +43,7 @@
 #include <Structs/AnimationGraphDescriptorManager.h>
 #include <Structs/AnimationVariables.h>
 #include <common/CoopTeleportGuard.h>
+#include <common/CoopOutfitSweepGuard.h>
 #include <PlayerCharacter.h>
 
 extern const AnimationGraphDescriptor* BehaviorVarPatch(BSAnimationGraphManager* pManager, Actor* pActor);
@@ -1503,9 +1504,12 @@ bool ShouldBlockRemoteActorInventoryHook(TESObjectREFR* apTarget, TESObjectREFR*
         return true;
     }
 
-    Actor* pActor = Cast<Actor>(apTarget);
-    if (!pActor)
+    // `formType` tells an Actor from a plain reference without walking the RTTI tree: this runs for every
+    // AddObjectToContainer / RemoveItem of the engine, the retries of the outfit sweep included.
+    if (apTarget->formType != Actor::Type)
         return false;
+
+    Actor* pActor = static_cast<Actor*>(apTarget);
 
     const auto* pExt = pActor->GetExtension();
     if (!pExt)
@@ -1547,6 +1551,39 @@ void MarkSharedCoopKeyOrClawAsQuestItem(TESObjectREFR* apOwner, TESForm* apItem,
     if (RfabCompat::IsSharedCoopKeyOrClaw(editorIdView, static_cast<uint8_t>(apItem->formType), apItem->formID, syncHomes))
         arEntry.IsQuestItem = true;
 }
+
+// The engine's outfit sweep (TESObjectREFR::RemoveOutfitItems, SkyrimSE.exe+0x28DBD0) calls the virtual RemoveItem
+// for an inventory entry whose extra list carries ExtraOutfitItem, rebuilds the inventory list and starts over,
+// until no entry has the marker left. It has no iteration limit: when one RemoveItem does not remove its entry the
+// thread never leaves the sweep (03.12.2026 02:03, main thread, 520 s of CPU, reached from
+// CharacterService::MaterializeRemoteView -> TESObjectREFR::EnableImpl). A sweep that makes progress never asks for
+// the same extra list twice in a row, so a repeat is the loop. After kNormalRepeats repeats the marker is taken off
+// the list: the sweep walks past the entry and returns, and the engine re-applies the outfit afterwards
+// (CoopOutfitSweepGuard.h).
+thread_local CoopOutfitSweepGuard::OutfitSweepGuard s_outfitSweepGuard;
+
+uint64_t OutfitSweepSteadyMilliseconds() noexcept
+{
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+void BreakStalledOutfitSweep(TESObjectREFR* apThis, TESBoundObject* apItem, ExtraDataList* apExtraList) noexcept
+{
+    if (!apThis || !apItem || !apExtraList || !apExtraList->Contains(ExtraDataType::OutfitItem))
+        return;
+
+    const auto cDecision = s_outfitSweepGuard.Evaluate(
+        apThis->formID, apItem->formID, reinterpret_cast<uintptr_t>(apExtraList), OutfitSweepSteadyMilliseconds());
+    if (!cDecision.StripMarker)
+        return;
+
+    const bool cUnlinked = apExtraList->UnlinkByType(ExtraDataType::OutfitItem);
+    spdlog::warn(
+        "[RFAB OutfitSweep] RemoveItem of item {:X} from {:X} did not remove the outfit entry after {} calls; its "
+        "ExtraOutfitItem marker was dropped (node unlinked: {}) so the engine's outfit sweep can finish",
+        apItem->formID, apThis->formID, cDecision.Repeats, cUnlinked);
+}
 } // namespace
 
 void TP_MAKE_THISCALL(HookAddInventoryItem, TESObjectREFR, TESBoundObject* apItem, ExtraDataList* apExtraData, int32_t aCount, TESObjectREFR* apOldOwner)
@@ -1572,14 +1609,15 @@ void TP_MAKE_THISCALL(HookAddInventoryItem, TESObjectREFR, TESBoundObject* apIte
         World::Get().GetRunner().Trigger(InventoryChangeEvent(apThis->formID, std::move(item)));
     }
 
-    spdlog::debug("Adding inventory item {:X} to {:X}", apItem ? apItem->formID : 0, apThis ? apThis->formID : 0);
-
     TiltedPhoques::ThisCall(RealAddInventoryItem, apThis, apItem, apExtraData, aCount, apOldOwner);
 }
 
 BSPointerHandle<TESObjectREFR>*
 TP_MAKE_THISCALL(HookRemoveInventoryItem, TESObjectREFR, BSPointerHandle<TESObjectREFR>* apResult, TESBoundObject* apItem, int32_t aCount, ITEM_REMOVE_REASON aReason, ExtraDataList* apExtraList, TESObjectREFR* apMoveToRef, const NiPoint3* apDropLoc, const NiPoint3* apRotate)
 {
+    // Engine safety, not networking: this runs whether or not the mod is connected.
+    BreakStalledOutfitSweep(apThis, apItem, apExtraList);
+
     if (World::IsCreated() &&
         World::IsConnectedCached() &&
         !ScopedInventoryOverride::IsOverriden() &&
@@ -1602,8 +1640,6 @@ TP_MAKE_THISCALL(HookRemoveInventoryItem, TESObjectREFR, BSPointerHandle<TESObje
 
         World::Get().GetRunner().Trigger(InventoryChangeEvent(apThis->formID, std::move(item)));
     }
-
-    spdlog::debug("Removing inventory item {:X} from {:X}", apItem ? apItem->formID : 0, apThis ? apThis->formID : 0);
 
     ScopedEquipOverride _;
 

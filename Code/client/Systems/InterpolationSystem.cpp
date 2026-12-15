@@ -17,7 +17,12 @@
 #include <CoopAnimationState.h>
 #include <CoopDamagePipeline.h>
 #include <CoopWorldStabilizer.h>
+#include <Misc/BSFixedString.h>
+#include <NetImmerse/NiNode.h>
 #include <World.h>
+
+#include <chrono>
+#include <unordered_map>
 
 void InterpolationSystem::Update(Actor* apActor, InterpolationComponent& aInterpolationComponent, const uint64_t aTick, const RemoteAnimationComponent* apAnimComponent) noexcept
 {
@@ -90,6 +95,50 @@ void InterpolationSystem::Update(Actor* apActor, InterpolationComponent& aInterp
         aInterpolationComponent.LastHorizontalSpeed = 0.0f;
         while (movements.size() > 2)
             movements.pop_front();
+
+        // v3.2.7: keep the LOOT ACTIVATOR glued to the visible ragdoll (header predicate). The
+        // freeze leaves the ref where death happened (or where the lagged interpolation last put
+        // it) while the Havok body keeps sliding - the prompt then floats away from the corpse
+        // ("pixel hunting"). Snap the ref to the pelvis (falls back to the skeleton root) every
+        // 300 ms; offsets are gated to sane small corrections and logged for field review.
+        static std::unordered_map<uint32_t, uint64_t> s_lastCorpseAlignMs;
+        static std::unordered_map<uint32_t, uint32_t> s_corpseAlignCount;
+        const uint64_t corpseAlignNowMs = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+        auto& lastCorpseAlignMs = s_lastCorpseAlignMs[apActor->formID];
+        if (corpseAlignNowMs - lastCorpseAlignMs >= 300)
+        {
+            lastCorpseAlignMs = corpseAlignNowMs;
+            if (NiNode* pCorpseRoot = apActor->GetNiNode())
+            {
+                BSFixedString pelvisName("NPC Pelvis [Pelv]");
+                NiAVObject* pVisual = pCorpseRoot->GetByName(pelvisName);
+                if (!pVisual)
+                    pVisual = pCorpseRoot;
+                // Skyrim SE layout: NiAVObject::world (NiTransform) starts at 0x30 - the same
+                // offset as this repo's pad30 member (NetImmerse/NiAVObject.h); only
+                // NiTransform::translate (its first member) is needed here.
+                const auto* pVisualBytes = reinterpret_cast<const uint8_t*>(pVisual);
+                const NiPoint3 visualPos = *reinterpret_cast<const NiPoint3*>(pVisualBytes + 0x30);
+                const float alignDx = visualPos.x - apActor->position.x;
+                const float alignDy = visualPos.y - apActor->position.y;
+                const float alignDz = visualPos.z - apActor->position.z;
+                const float alignDistSq = alignDx * alignDx + alignDy * alignDy + alignDz * alignDz;
+                if (CoopWorldStabilizer::ShouldAlignCorpseActivatorToRagdoll(true, alignDistSq))
+                {
+                    apActor->ForcePosition(visualPos);
+                    const uint32_t alignCount = ++s_corpseAlignCount[apActor->formID];
+                    if (alignCount <= 5 || (alignCount % 50) == 0)
+                    {
+                        spdlog::info("[RFAB CorpseAlign] npc {:X} dist={:.0f} pelvis={} count={}",
+                                     apActor->formID, std::sqrt(alignDistSq), pVisual != pCorpseRoot,
+                                     alignCount);
+                    }
+                }
+            }
+        }
         return;
     }
 

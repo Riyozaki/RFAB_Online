@@ -521,8 +521,19 @@ bool CharacterService::RequestServerAssignment(const entt::entity aEntity) const
 
     if (pResolvedTemplateNpc)
         pNpc = pResolvedTemplateNpc;
-    else if (pNpc->IsTemporary())
+
+    // v3.2.11: walk the template/source chain up to 8 hops so a dynamic 0xFF00xxxx clone still
+    // publishes the STATIC plugin base. The server caches it and every peer pins its copy to it,
+    // which is what makes sex/race/equipment identical on both machines (template parity).
+    for (int hop = 0; hop < 8 && pNpc && pNpc->IsTemporary(); ++hop)
+    {
+        if (TESNPC* pWalkSource = TESNPC::GetLeveledSourceNpc(pNpc))
+        {
+            pNpc = pWalkSource;
+            continue;
+        }
         pNpc = pNpc->GetTemplateBase();
+    }
 
     if (!isPlayer)
     {
@@ -530,11 +541,15 @@ bool CharacterService::RequestServerAssignment(const entt::entity aEntity) const
             m_world.GetModSystem().GetServerModId(pNpc->formID, message.FormId) &&
             message.FormId.ModId != std::numeric_limits<uint32_t>::max())
         {
-            // Resolved static plugin TESNPC FormId
+            // Resolved static plugin TESNPC FormId - publish it so every peer rolls from the same seed.
+            spdlog::info("[RFAB template] publish ref={:X} base={:X}",
+                         formIdComponent.Id, pNpc->formID);
         }
         else
         {
             message.FormId = GameId{};
+            spdlog::warn("[RFAB template] publish FAILED ref={:X} base={:X} (no static source; peers will diverge)",
+                         formIdComponent.Id, pNpc ? pNpc->formID : 0u);
             if (isTemporary)
             {
                 spdlog::debug(
@@ -664,8 +679,19 @@ bool CharacterService::ReconcileLoadedRemoteSpeciesMismatch(
     const entt::entity ownerEntity = FindActorEntityByFormId(apActor->formID);
     const bool hasLocalComponent = (ownerEntity != entt::null && m_world.all_of<LocalComponent>(ownerEntity));
 
-    const uint32_t currentRaceFormId =
+    const bool baseIsTemporary = (apActor->baseForm->formID & 0xFF000000u) == 0xFF000000u;
+    uint32_t currentRaceFormId =
         (pCurrentNpc && pCurrentNpc->raceForm.race) ? pCurrentNpc->raceForm.race->formID : 0u;
+    // v3.2.12 (A3): for a dynamic 0xFF clone GetLeveledTemplateBase() resolves to the published
+    // static, so both races came out identical and this reconcile never fired (0 SpeciesSync rows
+    // in the entire 07.12 session). Read the race off the CLONE — that is the rolled result we
+    // must fix; baseIsTemporary then forces the swap past the race-equality check (same-race
+    // variants diverge too) while every state gate below stays in place.
+    if (baseIsTemporary)
+    {
+        if (auto* pCloneNpc = Cast<TESNPC>(apActor->baseForm); pCloneNpc && pCloneNpc->raceForm.race)
+            currentRaceFormId = pCloneNpc->raceForm.race->formID;
+    }
     const uint32_t expectedRaceFormId =
         pExpectedNpc->raceForm.race ? pExpectedNpc->raceForm.race->formID : 0u;
 
@@ -676,7 +702,8 @@ bool CharacterService::ReconcileLoadedRemoteSpeciesMismatch(
             apActor->IsDead(),
             apActor->IsInCombat(),
             currentRaceFormId,
-            expectedRaceFormId))
+            expectedRaceFormId,
+            baseIsTemporary))
     {
         return false;
     }

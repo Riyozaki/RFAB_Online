@@ -40,6 +40,8 @@ struct Actor : TESObjectREFR
         const NiPoint3& acPosition,
         const NiPoint3& acRotation) noexcept;
     static GamePtr<Actor> Spawn(uint32_t aBaseFormId) noexcept;
+    // True while the engine is building this reference's 3D (TESObjectREFR::UpdateReference3D) on any thread.
+    static bool Is3DInitializationInProgress(uint32_t aFormId) noexcept;
     static GamePtr<Actor> LookupByHandle(uint32_t aHandle) noexcept;
     template <class T>
     static GamePtr<Actor> LookupByHandle(const BSPointerHandle<T>& acHandle) noexcept
@@ -249,8 +251,16 @@ struct Actor : TESObjectREFR
     void ForcePosition(const NiPoint3& acPosition) noexcept;
     void ResetTeleportPhysics(float aNewZ) noexcept;
     void SetWeaponDrawnEx(bool aDraw) noexcept;
+
+    // v3.2.8: re-applies the worn weapon through EquipManager after a mid-fight ownership grant or an
+    // aggro wake (the same repair `equipitem <id>` does from the console). Applies no package, touches no
+    // animation flag, sends no packet. Returns true when the actor was refreshed.
+    bool ReassertEquippedWeapon(const char* apReason, bool aIsEngagedInCombat, bool aAllowDrawFlagRefresh) noexcept;
     void SetPackage(TESPackage* apPackage) noexcept;
-    void SetActorInventory(const Inventory& aInventory) noexcept;
+    // v3.2.10: aForce bypasses the "inventory already matches" early-out, which compares entries but not
+    // whether the worn weapon actually landed in a hand. On a local -> remote handoff the inventory can
+    // look equal while the puppet has no weapon equipped (07.12 log: peer 36CE2 drawn=true, hands empty).
+    void SetActorInventory(const Inventory& acInventory, bool aForce = false) noexcept;
     void SetMagicEquipment(const MagicEquipment& acEquipment) noexcept;
     void SetEssentialEx(bool aSet) noexcept;
     void SetNoBleedoutRecovery(bool aSet) noexcept;
@@ -288,6 +298,12 @@ struct Actor : TESObjectREFR
     bool RemoveSpell(MagicItem* apSpell) noexcept;
     void SetOutfit(BGSOutfit* apOutfit, bool aIsSleepOutfit = false);
     void EquipOutfit(bool aIsSleepOutfit = false) noexcept;
+    // v3.2.9: armour-only re-dress. EquipOutfit() also puts the outfit weapon on, which replaced RFAB's
+    // scripted boss weapons on the naked-check path (the restore in InventoryService then had to fight it,
+    // with the hands swapped). Callers that only need the body covered ask for armour.
+    void EquipOutfitArmorOnly(bool aIsSleepOutfit = false) noexcept;
+    // v3.2.9: the weapon half of the outfit, only ever applied when the right hand is empty.
+    bool EquipOutfitWeapon() noexcept;
 
     enum ActorBoolBits : uint32_t
     {

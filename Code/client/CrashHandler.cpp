@@ -26,6 +26,40 @@ std::string SerializeTimePoint(const time_point& time, const std::string& format
     return ss.str();
 }
 
+// v3.2.6: dump 32 raw QWORDs from the faulting stack into the console log. POD-only locals with
+// a per-slot __try/__except so MSVC does not require object unwinding here (error C2712).
+static void LogRawStackFromRsp(uintptr_t aSp) noexcept
+{
+    char buf[2304];
+    int pos = std::snprintf(buf, sizeof(buf), "Crash stack from RSP=0x%llX:\n",
+                            static_cast<unsigned long long>(aSp));
+    if (pos < 0)
+        return;
+    for (int i = 0; i < 32; ++i)
+    {
+        unsigned long long value = 0;
+        int readOk = 0;
+        __try
+        {
+            value = *reinterpret_cast<const unsigned long long*>(aSp + static_cast<uintptr_t>(i) * 8);
+            readOk = 1;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            readOk = 0;
+        }
+        if (!readOk)
+        {
+            if (pos < static_cast<int>(sizeof(buf)) - 32)
+                pos += std::snprintf(buf + pos, sizeof(buf) - pos, "RSP+0x%02X: <unreadable>\n", i * 8);
+            break;
+        }
+        if (pos < static_cast<int>(sizeof(buf)) - 48)
+            pos += std::snprintf(buf + pos, sizeof(buf) - pos, "RSP+0x%02X: 0x%llX\n", i * 8, value);
+    }
+    spdlog::critical("{}", buf);
+}
+
 // Uses AddVectoredContinueHandler + SetUnhandledExceptionFilter (NEVER first-chance AddVectoredExceptionHandler):
 // - Handled first-chance probes in .NET Script Framework (clr.dll), USVFS, and DirectX are caught cleanly by
 //   their own SEH/CLR frames without ever invoking this callback.
@@ -70,6 +104,21 @@ static void RecordFatalCrashOnce(PEXCEPTION_POINTERS pExceptionInfo)
                      rip,
                      modUtf8,
                      modBase ? (rip - modBase) : rip);
+
+    // v3.2.6: registers + raw stack straight into the game console log (the boot file already has
+    // the full UNHANDLED_CRASH line; the console log only carried code/RIP/module, which forced a
+    // minidump round-trip for every AV analysis).
+    if (pExceptionInfo->ContextRecord)
+    {
+        const CONTEXT* c = pExceptionInfo->ContextRecord;
+        spdlog::critical(
+            "Crash regs: RAX=0x{:X} RBX=0x{:X} RCX=0x{:X} RDX=0x{:X} RSI=0x{:X} RDI=0x{:X} RSP=0x{:X} RBP=0x{:X}",
+            c->Rax, c->Rbx, c->Rcx, c->Rdx, c->Rsi, c->Rdi, c->Rsp, c->Rbp);
+        spdlog::critical(
+            "Crash regs2: R8=0x{:X} R9=0x{:X} R10=0x{:X} R11=0x{:X} R12=0x{:X} R13=0x{:X} R14=0x{:X} R15=0x{:X}",
+            c->R8, c->R9, c->R10, c->R11, c->R12, c->R13, c->R14, c->R15);
+        LogRawStackFromRsp(static_cast<uintptr_t>(c->Rsp));
+    }
 
 #if (IS_MASTER)
     volatile static bool bMiniDump = false;

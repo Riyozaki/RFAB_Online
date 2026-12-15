@@ -598,6 +598,25 @@ void CharacterService::OnCharacterInteriorCellChange(const CharacterInteriorCell
     ReconcileEntityForAllObservers(acEvent.Entity);
 }
 
+namespace
+{
+// v3.2.10b — readable ownership decision for the server log.
+[[nodiscard]] const char* StickyOwnerDecisionName(CoopOwnership::ClaimDecision aDecision) noexcept
+{
+    switch (aDecision)
+    {
+    case CoopOwnership::ClaimDecision::kAccept: return "accept";
+    case CoopOwnership::ClaimDecision::kAlreadyOwner: return "already-owner";
+    case CoopOwnership::ClaimDecision::kRejectPlayerAvatar: return "reject-avatar";
+    case CoopOwnership::ClaimDecision::kRejectSummonPinned: return "reject-summon";
+    case CoopOwnership::ClaimDecision::kRejectChallengerDowned: return "reject-challenger-downed";
+    case CoopOwnership::ClaimDecision::kRejectHoldWindowActive: return "reject-hold-window";
+    case CoopOwnership::ClaimDecision::kRejectOwnerActiveInCombatOrNonLeader: return "reject-owner-live";
+    default: return "unknown";
+    }
+}
+} // namespace
+
 void CharacterService::OnAssignCharacterRequest(const PacketEvent<AssignCharacterRequest>& acMessage) const noexcept
 {
     auto& message = acMessage.Packet;
@@ -781,18 +800,28 @@ void CharacterService::OnAssignCharacterRequest(const PacketEvent<AssignCharacte
 
                 if (canChallengeOwnership)
                 {
-                    const auto claimDecision = CoopOwnership::EvaluateVoluntaryClaim(
-                        pOwningPlayer ? pOwningPlayer->GetId() : 0,
-                        acMessage.pPlayer->GetId(),
-                        existingOwnerComp.LastChangedAtMs,
-                        SteadyClockMs(),
-                        characterComponent.IsPlayer(),
-                        characterComponent.IsPlayerSummon(),
-                        ownerValidInRange,
-                        false,
-                        challengerDowned,
-                        {},
-                        isCalmPartyLeader);
+                    // v3.2.10: same sticky-owner policy as the claim path (party leadership is not a reason).
+                    (void)isCalmPartyLeader;
+                    CoopOwnership::StickyOwnerInput assignIn{};
+                    assignIn.CurrentOwnerPlayerId = pOwningPlayer ? pOwningPlayer->GetId() : 0;
+                    assignIn.ChallengerPlayerId = acMessage.pPlayer->GetId();
+                    assignIn.CurrentOwnerConnected = pOwningPlayer != nullptr;
+                    assignIn.CurrentOwnerInRange = ownerValidInRange;
+                    assignIn.CurrentOwnerInCombat = characterComponent.IsWeaponDrawn();
+                    assignIn.ChallengerDowned = challengerDowned;
+                    assignIn.ExplicitOwnerHandoff = false;
+                    assignIn.IsMount = characterComponent.IsMount();
+                    assignIn.IsPlayerAvatar = characterComponent.IsPlayer();
+                    assignIn.IsPlayerSummon = characterComponent.IsPlayerSummon();
+                    const auto claimDecision = CoopOwnership::EvaluateStickyOwnerClaim(assignIn);
+                    spdlog::info("[RFAB owner] assign npc={:X} challenger={} owner={} connected={} inRange={} drawn={} -> {}",
+                                 World::ToInteger(existingEntity),
+                                 acMessage.pPlayer->GetId(),
+                                 assignIn.CurrentOwnerPlayerId,
+                                 assignIn.CurrentOwnerConnected ? 1 : 0,
+                                 assignIn.CurrentOwnerInRange ? 1 : 0,
+                                 assignIn.CurrentOwnerInCombat ? 1 : 0,
+                                 StickyOwnerDecisionName(claimDecision));
 
                     // Transfer ownership ONLY if entity is dormant/orphaned, current owner left range/disconnected,
                     // OR party leader is claiming a calm non-combat world NPC after anti-flap hold.
@@ -1178,32 +1207,41 @@ void CharacterService::OnOwnershipClaimRequest(const PacketEvent<RequestOwnershi
         m_world.GetPartyService().IsPlayerLeader(acMessage.pPlayer) && !pCharComp->IsWeaponDrawn();
     const uint64_t nowMs = SteadyClockMs();
 
-    auto decision = CoopOwnership::EvaluateVoluntaryClaim(
-        pCurrentOwner ? pCurrentOwner->GetId() : 0,
-        acMessage.pPlayer->GetId(),
-        pOwnerComp->LastChangedAtMs,
-        nowMs,
-        pCharComp->IsPlayer(),
-        pCharComp->IsPlayerSummon(),
-        currentOwnerInRange,
-        false,
-        challengerDowned,
-        {},
-        challengerIsCalmPartyLeader);
+    // v3.2.10: "Sticky Owner" policy. The old code let the party leader take a live, in-range guest's
+    // actor (`allowedVoluntaryTakeover = IsMount || (IsLeader && !IsWeaponDrawn())`); with a faster-loading
+    // guest that produced two clients simulating the same bandit and one weapon-sheathed NPC. Ownership is
+    // simulation authority only: it moves when the owner disconnects, leaves range, or hands it over.
+    (void)challengerIsCalmPartyLeader;
 
-    if (decision == CoopOwnership::ClaimDecision::kAccept &&
-        pCurrentOwner != nullptr &&
-        pCurrentOwner != acMessage.pPlayer &&
-        currentOwnerInRange)
-    {
-        // Simulation Authority != Combat Target: while the current owner is connected and in range,
-        // only allow mounting a horse (`IsMount()`) or calm non-combat takeover by the party leader.
-        const bool allowedVoluntaryTakeover =
-            pCharComp->IsMount() ||
-            (m_world.GetPartyService().IsPlayerLeader(acMessage.pPlayer) && !pCharComp->IsWeaponDrawn());
-        if (!allowedVoluntaryTakeover)
-            decision = CoopOwnership::ClaimDecision::kRejectOwnerActiveInCombatOrNonLeader;
-    }
+    CoopOwnership::StickyOwnerInput stickyIn{};
+    stickyIn.CurrentOwnerPlayerId = pCurrentOwner ? pCurrentOwner->GetId() : 0;
+    stickyIn.ChallengerPlayerId = acMessage.pPlayer->GetId();
+    // Player has no liveness accessor; a non-null owner pointer is the same assumption the rest of this
+    // file (and TransferOwnership) already makes, and the pointer is cleared to null for orphans.
+    stickyIn.CurrentOwnerConnected = pCurrentOwner != nullptr;
+    stickyIn.CurrentOwnerInRange = currentOwnerInRange;
+    stickyIn.CurrentOwnerInCombat = pCharComp->IsWeaponDrawn();
+    stickyIn.ChallengerDowned = challengerDowned;
+    stickyIn.ExplicitOwnerHandoff = false;
+    stickyIn.IsMount = pCharComp->IsMount();
+    stickyIn.IsPlayerAvatar = pCharComp->IsPlayer();
+    stickyIn.IsPlayerSummon = pCharComp->IsPlayerSummon();
+
+    auto decision = CoopOwnership::EvaluateStickyOwnerClaim(stickyIn);
+
+    // v3.2.10b — ownership decisions are observable from the server log. "reject-owner-live" here means a
+    // live, in-range owner kept the actor (no second simulator); "accept" means the actor was orphaned or
+    // handed over. Two "accept" lines for the same actor in a few seconds is the field signature of the
+    // split-brain this release fixes.
+    spdlog::info("[RFAB owner] claim npc={:X} challenger={} owner={} connected={} inRange={} drawn={} -> {}",
+                 acMessage.Packet.ServerId,
+                 acMessage.pPlayer->GetId(),
+                 pCurrentOwner ? pCurrentOwner->GetId() : 0u,
+                 stickyIn.CurrentOwnerConnected ? 1 : 0,
+                 stickyIn.CurrentOwnerInRange ? 1 : 0,
+                 stickyIn.CurrentOwnerInCombat ? 1 : 0,
+                 StickyOwnerDecisionName(decision));
+
 
     if (decision != CoopOwnership::ClaimDecision::kAccept && decision != CoopOwnership::ClaimDecision::kAlreadyOwner)
     {

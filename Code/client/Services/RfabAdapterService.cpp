@@ -199,6 +199,12 @@ void RfabAdapterService::CollectPartyPeerActorFormIds(TiltedPhoques::Vector<uint
     RfabCombatRules::CollectPartyPeerActorFormIds(m_coopCombatSnapshot, aOutFormIds);
 }
 
+void RfabAdapterService::CollectPartyAggroTargetActorFormIds(TiltedPhoques::Vector<uint32_t>& aOutFormIds) const noexcept
+{
+    std::lock_guard<std::mutex> lock(m_coopSnapshotMutex);
+    RfabCombatRules::CollectPartyAggroTargetActorFormIds(m_coopCombatSnapshot, aOutFormIds);
+}
+
 void RfabAdapterService::SetLocalAllyProtectionEnabled(bool aEnabled, bool aShowHudNotification) noexcept
 {
     if (!m_transport.IsConnected())

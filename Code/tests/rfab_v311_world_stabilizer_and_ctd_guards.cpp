@@ -160,13 +160,19 @@ TEST_CASE("v3.1.1 Wildlife variant & duplicate encounter stabilization across cl
 
 TEST_CASE("v3.1.1 Combat proximity wakeup, lethal overkill, corpse freeze, quickload masks, and teleport guards", "[rfab][v311][gameplay]")
 {
-    SECTION("Symmetric peer proximity aggro wakes hostile AI while skipping furniture Draugr, ghosts, sneaking, and floor separation")
+    SECTION("Symmetric peer proximity aggro wakes hostile AI while skipping ghosts, scenes, sneaking, and floor separation")
     {
         CHECK(CoopWorldStabilizer::ShouldWakeLocalHostileNpcForPeer(
             false, false, false, false, false, false, false, true, false, false, false, 400.0f * 400.0f, 40.0f));
-        // Sleeping Draugr in sarcophagus (`isNpcInFurniture = true`) must NOT wake prematurely:
-        CHECK_FALSE(CoopWorldStabilizer::ShouldWakeLocalHostileNpcForPeer(
+        // v3.2.6: a furniture-seated hostile near a peer WAKES — the vanilla bandit behavior (leave
+        // the seat and fight). The old furniture block hid chair-locked bandits for entire fights.
+        CHECK(CoopWorldStabilizer::ShouldWakeLocalHostileNpcForPeer(
             false, false, false, false, false, true, false, true, false, false, false, 200.0f * 200.0f, 10.0f));
+        // Ghost (ethereal/statue) and scripted-scene locks still block the wake:
+        CHECK_FALSE(CoopWorldStabilizer::ShouldWakeLocalHostileNpcForPeer(
+            false, false, false, false, true, false, false, true, false, false, false, 200.0f * 200.0f, 10.0f));
+        CHECK_FALSE(CoopWorldStabilizer::ShouldWakeLocalHostileNpcForPeer(
+            false, false, false, false, false, false, true, true, false, false, false, 200.0f * 200.0f, 10.0f));
         // Sneaking peer must NOT bypass Skyrim stealth:
         CHECK_FALSE(CoopWorldStabilizer::ShouldWakeLocalHostileNpcForPeer(
             false, false, false, false, false, false, false, true, false, true, false, 200.0f * 200.0f, 10.0f));
@@ -337,13 +343,23 @@ TEST_CASE("v3.1.7-arena co-op aggro: peer proximity and peer damage share the sm
         CHECK(avSvcCpp.find("World::Get().GetRunner().Trigger(HitEvent(pAttacker->formID, pActor->formID));") != std::string::npos);
         // The calm-only gate that made peer hits on an already-fighting NPC a no-op must be gone:
         CHECK(avSvcCpp.find("pAttacker && !pActor->IsInCombat())") == std::string::npos);
+        CHECK(avSvcCpp.find("pAttacker->IsPlayerSummon()") != std::string::npos);
         const std::string combatCpp = LoadV311RepoFile(root, "Code/client/Services/Generic/CombatService.cpp");
         CHECK(combatCpp.find("void CombatService::EngageCoopCombatTarget(") != std::string::npos);
         CHECK(combatCpp.find("EngageCoopCombatTarget(pHittee, pHitter, hitteeEntity, \"hit\");") != std::string::npos);
-        CHECK(combatCpp.find("EngageCoopCombatTarget(pNpc, pPeer, npcEntity, \"proximity-retarget\");") != std::string::npos);
+        CHECK(combatCpp.find("EngageCoopCombatTarget(pNpc, pTarget, npcEntity, \"proximity-retarget\");") != std::string::npos);
         CHECK(combatCpp.find("ShouldWakeLocalHostileNpcForPeer(") != std::string::npos);
+        CHECK(combatCpp.find("FindBestStandingPlayerTargetFor(pNpc)") != std::string::npos);
+        CHECK(combatCpp.find("CollectPartyAggroTargetActorFormIds(aggroTargetFormIds)") != std::string::npos);
+        CHECK(combatCpp.find("pNpc->IsHostileToActor(pTarget)") != std::string::npos);
+        CHECK(combatCpp.find("const bool isPlayerSummon =") != std::string::npos);
+        CHECK(combatCpp.find("downed-target-retarget") != std::string::npos);
+        CHECK(combatCpp.find("pHitter->IsPlayerSummon()") != std::string::npos);
+        CHECK(combatCpp.find("if (aggroTargetFormIds.empty())") == std::string::npos);
         // In-combat NPCs must no longer be filtered out before the peer loop:
         CHECK(combatCpp.find("if (pNpc->IsDead() || pNpc->IsInCombat() || isNpcPlayer || isTeammateOrCommanded)") == std::string::npos);
+        const std::string downedCpp = LoadV311RepoFile(root, "Code/client/Services/DownedStateService.cpp");
+        CHECK(downedCpp.find("downed-redirect npc={:X}") != std::string::npos);
         const std::string combatH = LoadV311RepoFile(root, "Code/client/Services/CombatService.h");
         CHECK(combatH.find("void EngageCoopCombatTarget(Actor* apNpc, Actor* apTarget, entt::entity aNpcEntity, const char* apReason) const noexcept;") != std::string::npos);
     }
